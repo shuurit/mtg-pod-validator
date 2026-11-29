@@ -5979,6 +5979,29 @@ input.gtu-in-prefilled {
 }
 .proposal-vote-yes[aria-pressed="true"] { background: var(--good-bg); border-color: var(--good); color: var(--good); font-weight: 600; }
 .proposal-vote-no[aria-pressed="true"] { background: var(--bad-bg); border-color: var(--bad); color: var(--bad); font-weight: 600; }
+/* The Discord poll link (buildProposalDiscordVote) is an <a>, so it takes
+   the button look itself: links get none of button's chrome. */
+a.proposal-vote-discord {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  text-decoration: none;
+}
+a.proposal-vote-discord:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  a.proposal-vote-discord:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
+}
+/* Text, not just colour, says which way: "You voted Yes". */
+.proposal-my-vote {
+  align-self: center;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+.proposal-my-vote.is-yes { color: var(--good); }
+.proposal-my-vote.is-no { color: var(--bad); }
 @media (pointer: coarse) {
   .proposal-vote,
   .proposal-reopen,

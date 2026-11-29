@@ -115,10 +115,14 @@
  *                POST /api/internal/collection-match, called by GET /deck-builder/candidates)
  *              wrangler secret put DECK_BRIDGE_KEY   (shared with archidekt-trading-app: its deck
  *                bridge, POST /api/internal/archidekt-*, behind /my-decks* and /archidekt/*)
+ *              wrangler secret put POD_VOTE_KEY   (shared with archidekt-trading-app: its
+ *                POST /api/internal/pod-vote/*, the proposal polls in the Discord vote channel
+ *                and the "new pod vote" DMs; unset = proposals vote in the app only)
  * Outside APIs, no keys: EDHREC + Scryfall (GET /deck-builder/candidates),
  *              Commander Spellbook (POST /deck-builder/combos)
  * Cron:        hourly (wrangler.toml [triggers]) -- refreshDeckSnapshots, the Decks
  *              tab's stored deck copies
+ *              every 5 minutes -- runProposalPollSync, the Discord proposal polls
  * Bindings:    KV namespace bound as DECK_CACHE
  *              D1 database bound as DB
  */
@@ -5755,8 +5759,9 @@ async function handlePlayerActiveWrite(request, env, session) {
 // majority of active players -- floor(n / 2) + 1, so 4 of 6 -- and never
 // by hand: settleProposals applies every transition (majority yes -> trial,
 // majority no or 14 days without a majority -> shelved, trial games played
-// -> adopted) on every read and after every vote. Discord announcements
-// are planned but on hold until a channel is chosen.
+// -> adopted) on every read and after every vote. Non-anonymous proposals
+// are voted on as polls in the Discord vote channel instead of in the app
+// -- see "Pod Proposals in the Discord vote channel" below.
 
 const PROPOSAL_VOTING_DAYS = 14;
 const PROPOSAL_TITLE_MAX = 120;
@@ -5900,19 +5905,32 @@ async function computeProposalsData(env, session) {
         })
         : votes.map(v => ({ playerId: v.player_id, name: nameOf(v.player_id), vote: v.vote })),
       canReopen: p.status === "shelved" && (p.proposed_by_player_id === myId || admin),
+      // Set when this proposal is voted on in the Discord poll at this
+      // link rather than in the app (votes then arrive via
+      // syncProposalPolls).
+      discordUrl: p.discord_url || null,
+      discordSyncedAt: p.discord_url ? p.discord_synced_at : null,
     };
   });
 
   return { generated_at: new Date().toISOString(), activeCount: members.length, majority, isAdmin: admin, proposals };
 }
 
-async function handleProposalsRead(env, session) {
+async function handleProposalsRead(env, ctx, session) {
+  // Fresh votes from the Discord polls first (at most once a minute per
+  // poll), so the board read right after is current.
+  try {
+    await syncProposalPolls(env, { minAgeSeconds: PROPOSAL_POLL_SYNC_MIN_AGE_SECONDS });
+  } catch (err) {
+    console.error(`proposal poll sync failed: ${err.message}`);
+  }
   let data;
   try {
     data = await computeProposalsData(env, session);
   } catch (err) {
     return jsonResponse({ error: "Failed to read proposals from D1", detail: err.message }, 500);
   }
+  ctx.waitUntil(closeDecidedProposalPolls(env).catch(err => console.error(`closing proposal polls failed: ${err.message}`)));
   return jsonResponse(data, 200, { "Cache-Control": "no-store" });
 }
 
@@ -5936,7 +5954,7 @@ function cleanProposalPoints(list) {
   return out;
 }
 
-async function handleProposalsWrite(request, env, session, pathname) {
+async function handleProposalsWrite(request, env, ctx, session, pathname) {
   let body;
   try {
     body = await request.json();
@@ -5961,9 +5979,15 @@ async function handleProposalsWrite(request, env, session, pathname) {
   }
   if (result && result.error) return jsonResponse({ error: result.error }, result.status || 400);
 
+  // A new or reopened proposal goes to Discord before answering, so the
+  // board below already carries its poll link.
+  if (result && result.announce) await postProposalToDiscord(env, result.announce);
+
   // Every write answers with the whole settled board, so the client never
   // has to guess what a vote just decided.
-  return jsonResponse(await computeProposalsData(env, session), 200);
+  const data = await computeProposalsData(env, session);
+  ctx.waitUntil(closeDecidedProposalPolls(env).catch(err => console.error(`closing proposal polls failed: ${err.message}`)));
+  return jsonResponse(data, 200);
 }
 
 async function createProposal(env, session, body) {
@@ -5999,7 +6023,7 @@ async function createProposal(env, session, body) {
     }
   }
   if (stmts.length) await env.DB.batch(stmts);
-  return { ok: true };
+  return { ok: true, announce: proposalId };
 }
 
 async function loadProposal(env, id) {
@@ -6011,6 +6035,9 @@ async function voteOnProposal(env, session, body) {
   const p = await loadProposal(env, body.proposalId);
   if (!p) return { error: "That proposal doesn't exist.", status: 404 };
   if (p.status !== "open") return { error: "Voting on this proposal has closed.", status: 409 };
+  if (p.discord_message_id) {
+    return { error: "This one is voted on in Discord -- use the poll in the vote channel.", status: 409 };
+  }
   // vote: null takes a vote back.
   if (body.vote === null) {
     await env.DB.prepare("DELETE FROM proposal_votes WHERE proposal_id = ? AND player_id = ?")
@@ -6057,11 +6084,14 @@ async function reopenProposal(env, session, body) {
     env.DB.prepare(`
       UPDATE proposals SET status = 'open', shelved_reason = NULL, decided_at = NULL,
         trial_after_game_id = NULL, reopen_count = reopen_count + 1,
-        voting_closes_at = datetime('now', '+${PROPOSAL_VOTING_DAYS} days')
+        voting_closes_at = datetime('now', '+${PROPOSAL_VOTING_DAYS} days'),
+        discord_channel_id = NULL, discord_message_id = NULL, discord_url = NULL,
+        discord_synced_at = NULL, discord_closed_at = NULL
       WHERE id = ?
     `).bind(p.id),
   ]);
-  return { ok: true };
+  // A Discord poll can't be restarted, so a reopened vote gets a new one.
+  return { ok: true, announce: p.id };
 }
 
 async function setProposalTrialGames(env, session, body) {
@@ -6074,6 +6104,313 @@ async function setProposalTrialGames(env, session, body) {
   }
   await env.DB.prepare("UPDATE proposals SET trial_games = ? WHERE id = ?").bind(body.trialGames, p.id).run();
   return { ok: true };
+}
+
+// ---------- Pod Proposals in the Discord vote channel ----------
+// Every non-anonymous proposal is posted as a native Discord poll in the
+// vote channel, through archidekt-trading-app's Tonk Tonk bot (its
+// /api/internal/pod-vote/* routes, guarded by POD_VOTE_KEY in
+// X-Pod-Vote-Key -- this Worker never holds a bot token). Discord is then
+// the only place that proposal is voted on: no API lets the app cast a poll
+// vote for someone, so voting in two places would mean two tallies.
+// syncProposalPolls copies the poll's voters into proposal_votes (matched
+// by players.discord_user_id), so settleProposals decides it exactly as
+// before, and closeDecidedProposalPolls ends the poll and posts the result
+// under it once it's decided. Anonymous proposals never get a poll -- a
+// Discord poll shows who voted -- and keep voting in the app.
+//
+// Every active member is DMed about each new vote either way.
+//
+// Off until POD_VOTE_KEY is set: without it nothing is posted and every
+// proposal votes in the app, as before. A proposal whose poll couldn't be
+// posted also stays app-voted.
+
+const POD_VOTE_TIMEOUT_MS = 20000;
+// How stale a poll's synced votes may be before a GET /proposals re-reads
+// them. The 5-minute cron catches up the rest.
+const PROPOSAL_POLL_SYNC_MIN_AGE_SECONDS = 60;
+const DISCORD_MESSAGE_MAX = 2000;
+
+async function podVoteCall(env, route, body) {
+  const res = await fetch(`${ARCHIDEKT_TRADING_APP_BASE_URL}/api/internal/pod-vote/${route}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Pod-Vote-Key": env.POD_VOTE_KEY },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(POD_VOTE_TIMEOUT_MS),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(`pod-vote/${route} failed: HTTP ${res.status} ${data.error || ""}`.trim());
+    err.status = res.status;
+    err.gone = !!data.gone;
+    throw err;
+  }
+  return data;
+}
+
+// "2026-11-29 18:04:11" (SQLite datetime('now'), UTC) -> ms.
+function sqlTimeMs(s) {
+  return Date.parse(String(s).replace(" ", "T") + "Z");
+}
+
+// Active members -- the people whose votes count -- with their Discord ids.
+async function proposalMembers(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT id, name, discord_user_id FROM players WHERE active = 1 AND playgroup_user_id IS NOT NULL"
+  ).all();
+  return results;
+}
+
+// The text above the poll. Only what's being voted on: a rule's Out -> In,
+// or just the title for an idea -- pros and cons stay in the app. Bullets
+// that don't fit Discord's 2000 characters are left for the app link.
+function formatProposalPollMessage({ proposal, points, proposerName, majority, activeCount }) {
+  const closesUnix = Math.floor(sqlTimeMs(proposal.voting_closes_at) / 1000);
+  const head = [
+    `📜 **Pod proposal #${proposal.id}** · ${proposal.kind === "rule" ? "Rule change" : "Idea"}` +
+      (proposal.applies_to ? ` · applies to ${proposal.applies_to}` : ""),
+  ];
+  const tail = [
+    `Proposed by ${proposerName}. ${majority} of ${activeCount} active players voting Yes passes it into a trial; ${majority} No shelves it.`,
+    `Only votes from players linked in the pod app count. Voting closes <t:${closesUnix}:R>.`,
+    `Details: <${APP_URL}>`,
+  ];
+  const body = [];
+  if (proposal.kind === "rule") {
+    for (const [side, label] of [["out", "Out"], ["in", "In"]]) {
+      const list = points.filter(pt => pt.side === side);
+      if (!list.length) continue;
+      body.push(`**${label}:**`);
+      for (const pt of list) body.push(`• ${pt.text}`);
+    }
+  }
+  const join = lines => lines.join("\n");
+  let text = join([...head, ...body, "", ...tail]);
+  while (text.length > DISCORD_MESSAGE_MAX && body.length) {
+    body.pop();
+    text = join([...head, ...body, "• …the rest is in the app", "", ...tail]);
+  }
+  return text.slice(0, DISCORD_MESSAGE_MAX);
+}
+
+// Everything postProposalToDiscord would send, without sending it -- shared
+// with GET /debug/proposal-discord, so the exact text can be checked before
+// anything goes to the real channel.
+async function buildProposalDiscordPost(env, proposalId) {
+  const proposal = await env.DB.prepare("SELECT * FROM proposals WHERE id = ?").bind(proposalId).first();
+  if (!proposal) return null;
+  const [pointsRes, proposer, members] = await Promise.all([
+    env.DB.prepare("SELECT side, text FROM proposal_points WHERE proposal_id = ? ORDER BY id").bind(proposalId).all(),
+    env.DB.prepare("SELECT name FROM players WHERE id = ?").bind(proposal.proposed_by_player_id).first(),
+    proposalMembers(env),
+  ]);
+  const majority = proposalMajority(members.length);
+  const hoursLeft = Math.ceil((sqlTimeMs(proposal.voting_closes_at) - Date.now()) / 3600000);
+  return {
+    proposal,
+    poll: proposal.anonymous ? null : {
+      question: proposal.title,
+      content: formatProposalPollMessage({
+        proposal,
+        points: pointsRes.results,
+        proposerName: proposer ? proposer.name : FORMER_PLAYER,
+        majority,
+        activeCount: members.length,
+      }),
+      durationHours: Math.min(768, Math.max(1, hoursLeft)),
+    },
+    closesAtUnix: Math.floor(sqlTimeMs(proposal.voting_closes_at) / 1000),
+    members,
+  };
+}
+
+// Posts a just-created (or just-reopened) proposal's poll and DMs every
+// active member. Never throws: a proposal is saved whether or not Discord
+// works, and one whose poll didn't post just keeps voting in the app.
+async function postProposalToDiscord(env, proposalId) {
+  if (!env.POD_VOTE_KEY) return;
+  let post;
+  try {
+    post = await buildProposalDiscordPost(env, proposalId);
+    if (!post || post.proposal.status !== "open") return;
+  } catch (err) {
+    console.error(`proposal ${proposalId}: building the Discord post failed: ${err.message}`);
+    return;
+  }
+
+  let voteUrl = APP_URL;
+  if (post.poll) {
+    try {
+      const posted = await podVoteCall(env, "create", post.poll);
+      await env.DB.prepare(`
+        UPDATE proposals SET discord_channel_id = ?, discord_message_id = ?, discord_url = ?,
+          discord_synced_at = datetime('now'), discord_closed_at = NULL
+        WHERE id = ?
+      `).bind(posted.channelId, posted.messageId, posted.jumpUrl, proposalId).run();
+      voteUrl = posted.jumpUrl;
+    } catch (err) {
+      // No poll means no Discord DM either -- the DM would point at a vote
+      // that doesn't exist. It's voted in the app like an anonymous one.
+      console.error(`proposal ${proposalId}: posting the poll failed, voting stays in the app: ${err.message}`);
+      return;
+    }
+  }
+
+  const reachable = post.members.filter(m => m.discord_user_id);
+  if (!reachable.length) return;
+  try {
+    const result = await podVoteCall(env, "notify", {
+      discordIds: reachable.map(m => m.discord_user_id),
+      title: post.proposal.title,
+      voteUrl,
+      closesAtUnix: post.closesAtUnix,
+      inDiscord: !!post.poll,
+    });
+    const failed = new Map((result.failed || []).map(f => [f.discordId, f.error]));
+    const sent = new Set(result.sent || []);
+    const stmts = [env.DB.prepare("DELETE FROM proposal_notifications WHERE proposal_id = ?").bind(proposalId)];
+    for (const m of reachable) {
+      if (!sent.has(m.discord_user_id) && !failed.has(m.discord_user_id)) continue;
+      stmts.push(env.DB.prepare("INSERT INTO proposal_notifications (proposal_id, player_id, status, error) VALUES (?, ?, ?, ?)")
+        .bind(proposalId, m.id, sent.has(m.discord_user_id) ? "sent" : "failed", failed.get(m.discord_user_id) || null));
+    }
+    await env.DB.batch(stmts);
+  } catch (err) {
+    console.error(`proposal ${proposalId}: DMs failed: ${err.message}`);
+  }
+}
+
+// Copies each open poll's voters into proposal_votes. Discord is the only
+// place a polled proposal is voted on, so its votes become exactly the
+// poll's: a vote taken back in Discord is removed here too. Voters with no
+// linked player are skipped -- they show in Discord's count but not the
+// app's. Only rows that changed are written. minAgeSeconds skips polls
+// synced more recently than that.
+async function syncProposalPolls(env, { minAgeSeconds = 0 } = {}) {
+  if (!env.POD_VOTE_KEY) return 0;
+  const { results: polls } = await env.DB.prepare(`
+    SELECT id, discord_message_id FROM proposals
+    WHERE status = 'open' AND discord_message_id IS NOT NULL
+      AND (discord_synced_at IS NULL OR discord_synced_at <= datetime('now', ?))
+  `).bind(`-${minAgeSeconds} seconds`).all();
+  if (!polls.length) return 0;
+
+  const { results: linked } = await env.DB.prepare(
+    "SELECT id, discord_user_id FROM players WHERE discord_user_id IS NOT NULL"
+  ).all();
+  const playerByDiscord = new Map(linked.map(p => [p.discord_user_id, p.id]));
+
+  let synced = 0;
+  for (const poll of polls) {
+    let voters;
+    try {
+      voters = await podVoteCall(env, "voters", { messageId: poll.discord_message_id });
+    } catch (err) {
+      console.error(`proposal ${poll.id}: reading the poll failed: ${err.message}`);
+      // A deleted poll message can't be read again; stop retrying it every
+      // few minutes, but keep its last votes.
+      if (err.gone) {
+        await env.DB.prepare("UPDATE proposals SET discord_synced_at = datetime('now') WHERE id = ?").bind(poll.id).run();
+      }
+      continue;
+    }
+    const want = new Map();
+    for (const vote of ["yes", "no"]) {
+      for (const discordId of voters[vote] || []) {
+        const playerId = playerByDiscord.get(discordId);
+        if (playerId) want.set(playerId, vote);
+      }
+    }
+    const { results: have } = await env.DB.prepare("SELECT player_id, vote FROM proposal_votes WHERE proposal_id = ?")
+      .bind(poll.id).all();
+    const stmts = [];
+    for (const row of have) {
+      if (!want.has(row.player_id)) {
+        stmts.push(env.DB.prepare("DELETE FROM proposal_votes WHERE proposal_id = ? AND player_id = ?").bind(poll.id, row.player_id));
+      }
+    }
+    const haveVote = new Map(have.map(r => [r.player_id, r.vote]));
+    for (const [playerId, vote] of want) {
+      if (haveVote.get(playerId) === vote) continue;
+      stmts.push(env.DB.prepare(`
+        INSERT INTO proposal_votes (proposal_id, player_id, vote) VALUES (?, ?, ?)
+        ON CONFLICT (proposal_id, player_id) DO UPDATE SET vote = excluded.vote, voted_at = datetime('now')
+      `).bind(poll.id, playerId, vote));
+    }
+    stmts.push(env.DB.prepare("UPDATE proposals SET discord_synced_at = datetime('now') WHERE id = ?").bind(poll.id));
+    await env.DB.batch(stmts);
+    synced++;
+  }
+  return synced;
+}
+
+function formatProposalResult(p, yes, no) {
+  const count = `${yes} yes · ${no} no`;
+  const reopen = "It's shelved, and can be reopened from the app.";
+  let line;
+  if (p.status === "trial" || p.status === "adopted") {
+    line = `✅ **Passed** (${count}). It starts as a ${p.trial_games}-game trial, and becomes a house rule once those games are played.`;
+  } else if (p.shelved_reason === "majority_no") {
+    line = `❌ **Rejected** (${count}). ${reopen}`;
+  } else {
+    line = `⌛ **No majority in ${PROPOSAL_VOTING_DAYS} days** (${count}). ${reopen}`;
+  }
+  return `**${p.title}**\n${line}`;
+}
+
+// Ends the poll of every proposal that's been decided since, and posts the
+// result under it. A decision is only ever made by settleProposals, so run
+// this after anything that settles (every proposals read and write, and the
+// cron).
+async function closeDecidedProposalPolls(env) {
+  if (!env.POD_VOTE_KEY) return 0;
+  const { results } = await env.DB.prepare(`
+    SELECT * FROM proposals
+    WHERE status != 'open' AND discord_message_id IS NOT NULL AND discord_closed_at IS NULL
+  `).all();
+  let closed = 0;
+  for (const p of results) {
+    const tally = await env.DB.prepare(`
+      SELECT SUM(vote = 'yes') AS yes, SUM(vote = 'no') AS no FROM proposal_votes WHERE proposal_id = ?
+    `).bind(p.id).first();
+    try {
+      await podVoteCall(env, "close", {
+        messageId: p.discord_message_id,
+        resultText: formatProposalResult(p, tally.yes || 0, tally.no || 0),
+      });
+    } catch (err) {
+      console.error(`proposal ${p.id}: closing the poll failed: ${err.message}`);
+      if (!err.gone) continue;
+    }
+    await env.DB.prepare("UPDATE proposals SET discord_closed_at = datetime('now') WHERE id = ?").bind(p.id).run();
+    closed++;
+  }
+  return closed;
+}
+
+// The 5-minute cron: catch up every poll's votes, settle, close what's
+// decided -- so a poll ends on time even if nobody opens the app.
+async function runProposalPollSync(env) {
+  if (!env.POD_VOTE_KEY) return;
+  await syncProposalPolls(env);
+  await computeProposalsData(env, null);
+  await closeDecidedProposalPolls(env);
+}
+
+// GET /debug/proposal-discord?id=N -- what postProposalToDiscord would post
+// for proposal N (the poll, and who'd be DMed), without posting anything.
+async function handleDebugProposalDiscord(request, env) {
+  const id = Number(new URL(request.url).searchParams.get("id"));
+  if (!Number.isInteger(id)) return jsonResponse({ error: "?id=<proposal id> is required" }, 400);
+  const post = await buildProposalDiscordPost(env, id);
+  if (!post) return jsonResponse({ error: "That proposal doesn't exist." }, 404);
+  return jsonResponse({
+    enabled: !!env.POD_VOTE_KEY,
+    proposalId: id,
+    poll: post.poll,
+    votesIn: post.poll ? "discord" : "app",
+    dm: post.members.map(m => ({ name: m.name, reachable: !!m.discord_user_id })),
+  }, 200, { "Cache-Control": "no-store" });
 }
 
 // ---------- router ----------
@@ -6225,11 +6562,11 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/proposals") {
-      return handleProposalsRead(env, session);
+      return handleProposalsRead(env, ctx, session);
     }
 
     if (request.method === "POST" && url.pathname.startsWith("/proposals")) {
-      return handleProposalsWrite(request, env, session, url.pathname);
+      return handleProposalsWrite(request, env, ctx, session, url.pathname);
     }
 
     if (request.method === "GET" && url.pathname === "/games") {
@@ -6272,6 +6609,10 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/seasons/close") {
       return handleSeasonClose(request, env, ctx, session);
+    }
+
+    if (request.method === "GET" && url.pathname === "/debug/proposal-discord") {
+      return handleDebugProposalDiscord(request, env);
     }
 
     if (request.method === "GET" && url.pathname === "/debug/season-winners") {
@@ -6317,9 +6658,14 @@ export default {
     return new Response("Not found", { status: 404, headers: corsHeaders() });
   },
 
-  // Hourly (wrangler.toml [triggers]): keep the Decks tab's stored deck
-  // copies fresh (refreshDeckSnapshots).
+  // wrangler.toml [triggers]: hourly, keep the Decks tab's stored deck
+  // copies fresh (refreshDeckSnapshots); every 5 minutes, sync the Discord
+  // proposal polls (runProposalPollSync).
   async scheduled(event, env, ctx) {
+    if (event.cron === "*/5 * * * *") {
+      ctx.waitUntil(runProposalPollSync(env).catch(err => console.error(`proposal poll sync failed: ${err.message}`)));
+      return;
+    }
     ctx.waitUntil(
       refreshDeckSnapshots(env, ctx).catch(err => console.error(`deck snapshot job failed: ${err.message}`))
     );
