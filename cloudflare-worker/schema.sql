@@ -389,11 +389,13 @@ CREATE TABLE live_table (
 
 -- Pod Proposals: house rules and ideas the pod votes on (see GET/POST
 -- /proposals in relay.js). kind decides how the app lays the bullets out:
--- a rule change reads as Out -> In, an idea as Pros & Cons. Status moves
--- open -> trial -> adopted, or open -> shelved, and a shelved proposal can
--- be reopened (back to open, votes cleared). Every transition after a vote
--- is decided by a majority of active players (see settleProposal), never
--- set by hand -- except trial_games, which only the admin changes.
+-- a rule change reads as Out -> In, an idea as Pros & Cons. Per the pod's
+-- Voting rule, a vote is decided only when it closes (voting_closes_at),
+-- never early: more Yes than No among the votes cast moves it straight to
+-- adopted, more No to shelved, and a tie waits for the admin to record a
+-- team battle's winner (tie_winner). A shelved proposal can be reopened
+-- (back to open, votes cleared). See settleProposals. ('trial' is no
+-- longer entered -- trials are off for now -- but stays valid for history.)
 CREATE TABLE proposals (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('rule', 'idea')),
@@ -407,8 +409,9 @@ CREATE TABLE proposals (
   shelved_reason TEXT CHECK (shelved_reason IN ('majority_no', 'expired')),
   proposed_by_player_id INTEGER NOT NULL REFERENCES players(id),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  -- 7 days after posting (or reopening). A proposal still open past this
-  -- with no majority is shelved as 'expired' the next time it's read.
+  -- 7 days after posting (or reopening). The vote is decided the first
+  -- time it's read after this; with no votes at all it's shelved as
+  -- 'expired'.
   voting_closes_at TEXT NOT NULL,
   decided_at TEXT,
   trial_games INTEGER NOT NULL DEFAULT 4,
@@ -433,7 +436,17 @@ CREATE TABLE proposals (
   discord_message_id TEXT,
   discord_url TEXT,
   discord_synced_at TEXT,
-  discord_closed_at TEXT
+  discord_closed_at TEXT,
+  -- What a kind 'rule' proposal does to house_rules when it passes
+  -- (applyProposalRuleChange in relay.js): 'add' a new rule named
+  -- rule_name, 'change' rule rule_target_id's text, or 'remove' it. The new
+  -- text is the proposal's In bullets. NULL for ideas.
+  rule_action TEXT CHECK (rule_action IN ('add', 'change', 'remove')),
+  rule_target_id INTEGER REFERENCES house_rules(id),
+  rule_name TEXT,
+  -- A vote that closes tied is settled by a team battle (the Voting
+  -- rule); the admin records which side won.
+  tie_winner TEXT CHECK (tie_winner IN ('yes', 'no'))
 );
 
 -- Every bullet on a proposal. side 'out'/'in' are the proposer's own rule

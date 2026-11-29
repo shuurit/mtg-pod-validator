@@ -5756,11 +5756,14 @@ async function handlePlayerActiveWrite(request, env, session) {
 }
 
 // ---------- GET/POST /proposals : Pod Proposals ----------
-// House rules and ideas the pod votes on. A proposal is decided by a
-// majority of active players -- floor(n / 2) + 1, so 4 of 6 -- and never
-// by hand: settleProposals applies every transition (majority yes -> trial,
-// majority no or 7 days without a majority -> shelved, trial games played
-// -> adopted) on every read and after every vote. Non-anonymous proposals
+// House rules and ideas the pod votes on. Per the pod's Voting rule, a
+// vote runs its full week and is decided only when it closes -- never early
+// -- by the votes cast: more Yes than No adopts it, more No shelves it, and
+// a tie waits for a team battle whose winner the admin records.
+// settleProposals applies that on every read and after every write. An
+// adopted rule proposal adds, changes or removes a house rule
+// (applyProposalRuleChange), which publishPodRules then mirrors in
+// #pod_rules. Non-anonymous proposals
 // are voted on as polls in the Discord vote channel instead of in the app
 // -- see "Pod Proposals in the Discord vote channel" below.
 
@@ -5780,37 +5783,71 @@ function proposalMajority(activeCount) {
   return Math.floor(activeCount / 2) + 1;
 }
 
+const HOUSE_RULE_NAME_MAX = 40;
+
+// The statements that carry an adopted rule proposal into house_rules --
+// run in the same batch that marks it adopted. Its In bullets become the
+// rule's text. Nothing for an idea, or a proposal from before rule actions.
+async function applyProposalRuleChange(env, p) {
+  if (p.kind !== "rule" || !p.rule_action) return [];
+  if (p.rule_action === "remove") {
+    return [env.DB.prepare(`
+      UPDATE house_rules SET status = 'removed', removed_by_proposal_id = ?, updated_at = datetime('now')
+      WHERE id = ? AND status = 'active' AND locked = 0
+    `).bind(p.id, p.rule_target_id)];
+  }
+  const { results } = await env.DB.prepare("SELECT text FROM proposal_points WHERE proposal_id = ? AND side = 'in' ORDER BY id")
+    .bind(p.id).all();
+  const text = results.map(r => r.text).join(" ");
+  if (!text) return [];
+  if (p.rule_action === "change") {
+    return [env.DB.prepare(`
+      UPDATE house_rules SET text = ?, changed_by_proposal_id = ?, updated_at = datetime('now')
+      WHERE id = ? AND status = 'active' AND locked = 0
+    `).bind(text, p.id, p.rule_target_id)];
+  }
+  return [env.DB.prepare(`
+    INSERT INTO house_rules (name, text, position, added_by_proposal_id)
+    SELECT ?, ?, COALESCE(MAX(position), 0) + 1, ? FROM house_rules
+  `).bind(p.rule_name, text, p.id)];
+}
+
 // Applies any transition that's now due and writes it back, so the state a
 // client reads is always already settled. Returns the proposals with
-// their (possibly new) status.
-async function settleProposals(env, proposals, votesByProposal, majority) {
-  const latest = await env.DB.prepare("SELECT MAX(id) AS id FROM games").first();
-  const latestGameId = latest && latest.id ? latest.id : 0;
+// their (possibly new) status. An open vote is only decided once it has
+// closed (the Voting rule: no ending early), by the votes cast; a tie
+// stays open, flagged awaiting_team_battle, until the admin records the
+// winner (settleProposalTeamBattle).
+async function settleProposals(env, proposals, votesByProposal) {
   const nowSql = (await env.DB.prepare("SELECT datetime('now') AS now").first()).now;
   const updates = [];
 
   for (const p of proposals) {
-    const votes = votesByProposal.get(p.id) || [];
-    const yes = votes.filter(v => v.vote === "yes").length;
-    const no = votes.filter(v => v.vote === "no").length;
-    if (p.status === "open") {
-      if (yes >= majority) {
-        p.status = "trial";
+    if (p.status === "open" && p.voting_closes_at <= nowSql) {
+      const votes = votesByProposal.get(p.id) || [];
+      const yes = votes.filter(v => v.vote === "yes").length;
+      const no = votes.filter(v => v.vote === "no").length;
+      if (yes > no) {
+        p.status = "adopted";
         p.decided_at = nowSql;
-        p.trial_after_game_id = latestGameId;
         updates.push(env.DB.prepare(
-          "UPDATE proposals SET status = 'trial', decided_at = ?, trial_after_game_id = ? WHERE id = ? AND status = 'open'"
-        ).bind(nowSql, latestGameId, p.id));
-      } else if (no >= majority || p.voting_closes_at < nowSql) {
+          "UPDATE proposals SET status = 'adopted', decided_at = ? WHERE id = ? AND status = 'open'"
+        ).bind(nowSql, p.id));
+        updates.push(...await applyProposalRuleChange(env, p));
+      } else if (no > yes || yes + no === 0) {
         p.status = "shelved";
-        p.shelved_reason = no >= majority ? "majority_no" : "expired";
+        p.shelved_reason = no > yes ? "majority_no" : "expired";
         p.decided_at = nowSql;
         updates.push(env.DB.prepare(
           "UPDATE proposals SET status = 'shelved', shelved_reason = ?, decided_at = ? WHERE id = ? AND status = 'open'"
         ).bind(p.shelved_reason, nowSql, p.id));
+      } else {
+        p.awaiting_team_battle = true;
       }
     }
     if (p.status === "trial") {
+      // Trials are off for now; one already running when that changed
+      // still finishes the old way.
       const played = await env.DB.prepare("SELECT COUNT(*) AS n FROM games WHERE id > ?")
         .bind(p.trial_after_game_id || 0).first();
       p.trial_games_played = played ? played.n : 0;
@@ -5823,12 +5860,15 @@ async function settleProposals(env, proposals, votesByProposal, majority) {
       }
     }
   }
+  // One batch, so a proposal is never adopted without its rule change.
+  // (discord_closed_at is cleared by settleProposalTeamBattle above so the
+  // poll gets a second reply with the battle's result.)
   if (updates.length) await env.DB.batch(updates);
   return proposals;
 }
 
 async function computeProposalsData(env, session) {
-  const [playersRes, proposalsRes, pointsRes, votesRes, admin] = await Promise.all([
+  const [playersRes, proposalsRes, pointsRes, votesRes, admin, rulesRes] = await Promise.all([
     env.DB.prepare("SELECT id, name, active, playgroup_user_id FROM players").all(),
     env.DB.prepare("SELECT * FROM proposals ORDER BY id DESC").all(),
     env.DB.prepare("SELECT id, proposal_id, side, text, added_by_player_id FROM proposal_points ORDER BY id").all(),
@@ -5843,7 +5883,9 @@ async function computeProposalsData(env, session) {
       JOIN players p ON p.id = v.player_id
     `).all(),
     isAdmin(env, session),
+    env.DB.prepare("SELECT id, name, text, locked, status FROM house_rules ORDER BY position, id").all(),
   ]);
+  const ruleById = new Map(rulesRes.results.map(r => [r.id, r]));
 
   const playerById = new Map(playersRes.results.map(p => [p.id, p]));
   const members = playersRes.results.filter(p => p.active && p.playgroup_user_id != null);
@@ -5869,7 +5911,7 @@ async function computeProposalsData(env, session) {
     pointsByProposal.get(pt.proposal_id)[pt.side].push({ id: pt.id, text: pt.text, addedBy: nameOf(pt.added_by_player_id) });
   }
 
-  const settled = await settleProposals(env, proposalsRes.results, memberVotesByProposal, majority);
+  const settled = await settleProposals(env, proposalsRes.results, memberVotesByProposal);
   const myId = session ? session.playerId : null;
 
   const proposals = settled.map(p => {
@@ -5911,10 +5953,25 @@ async function computeProposalsData(env, session) {
       // syncProposalPolls).
       discordUrl: p.discord_url || null,
       discordSyncedAt: p.discord_url ? p.discord_synced_at : null,
+      // What it does to the house rules if it passes.
+      ruleAction: p.rule_action || null,
+      ruleName: p.rule_action === "add" ? p.rule_name
+        : p.rule_target_id && ruleById.has(p.rule_target_id) ? ruleById.get(p.rule_target_id).name : null,
+      // Closed tied: waiting for the admin to record the team battle.
+      awaitingTeamBattle: !!p.awaiting_team_battle,
+      tieWinner: p.tie_winner || null,
     };
   });
 
-  return { generated_at: new Date().toISOString(), activeCount: members.length, majority, isAdmin: admin, proposals };
+  return {
+    generated_at: new Date().toISOString(),
+    activeCount: members.length,
+    majority,
+    isAdmin: admin,
+    proposals,
+    // For the New proposal form's "Change / Remove which rule?" picker.
+    houseRules: rulesRes.results.filter(r => r.status === "active").map(r => ({ id: r.id, name: r.name, text: r.text, locked: !!r.locked })),
+  };
 }
 
 async function handleProposalsRead(env, ctx, session) {
@@ -5974,6 +6031,7 @@ async function handleProposalsWrite(request, env, ctx, session, pathname) {
     else if (pathname === "/proposals/points") result = await addProposalPoint(env, session, body);
     else if (pathname === "/proposals/reopen") result = await reopenProposal(env, session, body);
     else if (pathname === "/proposals/trial") result = await setProposalTrialGames(env, session, body);
+    else if (pathname === "/proposals/team-battle") result = await settleProposalTeamBattle(env, session, body);
     else return new Response("Not found", { status: 404, headers: corsHeaders() });
   } catch (err) {
     return jsonResponse({ error: "Failed to save the proposal", detail: err.message }, 500);
@@ -6003,17 +6061,42 @@ async function createProposal(env, session, body) {
     sides[side] = cleanProposalPoints(body[side]);
     if (!sides[side]) return { error: `Each bullet needs text, up to ${PROPOSAL_POINT_MAX} characters, and at most ${PROPOSAL_POINTS_PER_SIDE_MAX} per list.` };
   }
-  if (body.kind === "rule" && (!sides.out.length || !sides.in.length)) {
-    return { error: "A rule change needs at least one Out bullet and one In bullet." };
+  // A rule proposal says which house rule it adds, changes or removes, so
+  // passing it can update #pod_rules. Out is the rule as it stands: for a
+  // change or removal it's filled in here from the rule itself.
+  let rule = { action: null, targetId: null, name: null };
+  if (body.kind === "rule") {
+    const action = body.ruleAction;
+    if (action !== "add" && action !== "change" && action !== "remove") {
+      return { error: "Say whether this adds a new rule, changes one, or removes one. (Refresh the app if you don't see that choice.)" };
+    }
+    if (action === "add") {
+      const name = cleanProposalText(body.ruleName, HOUSE_RULE_NAME_MAX);
+      if (!name) return { error: `Give the new rule a short name (up to ${HOUSE_RULE_NAME_MAX} characters), like "Scooping".` };
+      const taken = await env.DB.prepare("SELECT 1 FROM house_rules WHERE status = 'active' AND lower(name) = lower(?)").bind(name).first();
+      if (taken) return { error: `There's already a rule called "${name}".` };
+      if (!sides.in.length) return { error: "Write the new rule as at least one In bullet." };
+      rule = { action, targetId: null, name };
+    } else {
+      const target = Number.isInteger(body.ruleTargetId)
+        ? await env.DB.prepare("SELECT * FROM house_rules WHERE id = ? AND status = 'active'").bind(body.ruleTargetId).first()
+        : null;
+      if (!target) return { error: "Pick the rule this changes or removes." };
+      if (target.locked) return { error: `${target.name} can't be voted on.` };
+      if (action === "change" && !sides.in.length) return { error: "Write the changed rule as at least one In bullet." };
+      if (action === "remove") sides.in = [];
+      sides.out = [target.text.length <= PROPOSAL_POINT_MAX ? target.text : target.text.slice(0, PROPOSAL_POINT_MAX - 1) + "…"];
+      rule = { action, targetId: target.id, name: null };
+    }
   }
   if (body.kind === "idea" && !sides.pro.length && !sides.con.length) {
     return { error: "An idea needs at least one pro or con." };
   }
 
   const insert = await env.DB.prepare(`
-    INSERT INTO proposals (kind, title, applies_to, anonymous, proposed_by_player_id, voting_closes_at)
-    VALUES (?, ?, ?, ?, ?, datetime('now', '+${PROPOSAL_VOTING_DAYS} days'))
-  `).bind(body.kind, title, appliesTo, body.anonymous ? 1 : 0, session.playerId).run();
+    INSERT INTO proposals (kind, title, applies_to, anonymous, proposed_by_player_id, voting_closes_at, rule_action, rule_target_id, rule_name)
+    VALUES (?, ?, ?, ?, ?, datetime('now', '+${PROPOSAL_VOTING_DAYS} days'), ?, ?, ?)
+  `).bind(body.kind, title, appliesTo, body.anonymous ? 1 : 0, session.playerId, rule.action, rule.targetId, rule.name).run();
   const proposalId = insert.meta.last_row_id;
 
   const stmts = [];
@@ -6035,7 +6118,9 @@ async function loadProposal(env, id) {
 async function voteOnProposal(env, session, body) {
   const p = await loadProposal(env, body.proposalId);
   if (!p) return { error: "That proposal doesn't exist.", status: 404 };
-  if (p.status !== "open") return { error: "Voting on this proposal has closed.", status: 409 };
+  if (p.status !== "open" || p.voting_closes_at <= (await env.DB.prepare("SELECT datetime('now') AS now").first()).now) {
+    return { error: "Voting on this proposal has closed.", status: 409 };
+  }
   if (p.discord_message_id) {
     return { error: "This one is voted on in Discord -- use the poll in the vote channel.", status: 409 };
   }
@@ -6087,12 +6172,32 @@ async function reopenProposal(env, session, body) {
         trial_after_game_id = NULL, reopen_count = reopen_count + 1,
         voting_closes_at = datetime('now', '+${PROPOSAL_VOTING_DAYS} days'),
         discord_channel_id = NULL, discord_message_id = NULL, discord_url = NULL,
-        discord_synced_at = NULL, discord_closed_at = NULL
+        discord_synced_at = NULL, discord_closed_at = NULL, tie_winner = NULL
       WHERE id = ?
     `).bind(p.id),
   ]);
   // A Discord poll can't be restarted, so a reopened vote gets a new one.
   return { ok: true, announce: p.id };
+}
+
+// A vote that closed tied is settled by a team battle (the Voting rule);
+// the admin records which side won, which decides it exactly as a Yes or
+// No majority would have.
+async function settleProposalTeamBattle(env, session, body) {
+  if (!(await isAdmin(env, session))) return { error: "Only the admin can record a team battle.", status: 403 };
+  if (body.winner !== "yes" && body.winner !== "no") return { error: "winner must be 'yes' or 'no'." };
+  const p = await loadProposal(env, body.proposalId);
+  if (!p) return { error: "That proposal doesn't exist.", status: 404 };
+  const data = await computeProposalsData(env, session);
+  const settled = data.proposals.find(x => x.id === p.id);
+  if (!settled || !settled.awaitingTeamBattle) return { error: "That vote isn't waiting on a team battle.", status: 409 };
+  const nowSql = (await env.DB.prepare("SELECT datetime('now') AS now").first()).now;
+  const stmts = body.winner === "yes"
+    ? [env.DB.prepare("UPDATE proposals SET status = 'adopted', decided_at = ?, tie_winner = 'yes', discord_closed_at = NULL WHERE id = ? AND status = 'open'").bind(nowSql, p.id),
+      ...await applyProposalRuleChange(env, p)]
+    : [env.DB.prepare("UPDATE proposals SET status = 'shelved', shelved_reason = 'majority_no', decided_at = ?, tie_winner = 'no', discord_closed_at = NULL WHERE id = ? AND status = 'open'").bind(nowSql, p.id)];
+  await env.DB.batch(stmts);
+  return { ok: true };
 }
 
 async function setProposalTrialGames(env, session, body) {
@@ -6165,15 +6270,19 @@ async function proposalMembers(env) {
 // The text above the poll. Only what's being voted on: a rule's Out -> In,
 // or just the title for an idea -- pros and cons stay in the app. Bullets
 // that don't fit Discord's 2000 characters are left for the app link.
-function formatProposalPollMessage({ proposal, points, proposerName, majority, activeCount }) {
+function formatProposalPollMessage({ proposal, points, proposerName, targetName }) {
   const closesUnix = Math.floor(sqlTimeMs(proposal.voting_closes_at) / 1000);
+  const action = proposal.kind !== "rule" ? "Idea"
+    : proposal.rule_action === "add" ? `New rule: **${proposal.rule_name}**`
+    : proposal.rule_action === "change" ? `Changes the **${targetName}** rule`
+    : proposal.rule_action === "remove" ? `Removes the **${targetName}** rule`
+    : "Rule change";
   const head = [
-    `📜 **Pod proposal #${proposal.id}** · ${proposal.kind === "rule" ? "Rule change" : "Idea"}` +
-      (proposal.applies_to ? ` · applies to ${proposal.applies_to}` : ""),
+    `📜 **Pod proposal #${proposal.id}** · ${action}` + (proposal.applies_to ? ` · applies to ${proposal.applies_to}` : ""),
   ];
   const tail = [
-    `Proposed by ${proposerName}. ${majority} of ${activeCount} active players voting Yes passes it into a trial; ${majority} No shelves it.`,
-    `Only votes from players linked in the pod app count. Voting closes <t:${closesUnix}:R>.`,
+    `Proposed by ${proposerName}. Voting closes <t:${closesUnix}:F> (<t:${closesUnix}:R>) and can't end early; change your vote any time before then.`,
+    `When it closes, more Yes than No passes it and a tie goes to a team battle. Only votes from players linked in the pod app count.`,
     `Details: <${APP_URL}>`,
   ];
   const body = [];
@@ -6200,12 +6309,12 @@ function formatProposalPollMessage({ proposal, points, proposerName, majority, a
 async function buildProposalDiscordPost(env, proposalId) {
   const proposal = await env.DB.prepare("SELECT * FROM proposals WHERE id = ?").bind(proposalId).first();
   if (!proposal) return null;
-  const [pointsRes, proposer, members] = await Promise.all([
+  const [pointsRes, proposer, members, target] = await Promise.all([
     env.DB.prepare("SELECT side, text FROM proposal_points WHERE proposal_id = ? ORDER BY id").bind(proposalId).all(),
     env.DB.prepare("SELECT name FROM players WHERE id = ?").bind(proposal.proposed_by_player_id).first(),
     proposalMembers(env),
+    proposal.rule_target_id ? env.DB.prepare("SELECT name FROM house_rules WHERE id = ?").bind(proposal.rule_target_id).first() : null,
   ]);
-  const majority = proposalMajority(members.length);
   const hoursLeft = Math.ceil((sqlTimeMs(proposal.voting_closes_at) - Date.now()) / 3600000);
   return {
     proposal,
@@ -6215,8 +6324,7 @@ async function buildProposalDiscordPost(env, proposalId) {
         proposal,
         points: pointsRes.results,
         proposerName: proposer ? proposer.name : FORMER_PLAYER,
-        majority,
-        activeCount: members.length,
+        targetName: target ? target.name : null,
       }),
       durationHours: Math.min(768, Math.max(1, hoursLeft)),
     },
@@ -6291,7 +6399,7 @@ async function syncProposalPolls(env, { minAgeSeconds = 0 } = {}) {
   if (!env.POD_VOTE_KEY) return 0;
   const { results: polls } = await env.DB.prepare(`
     SELECT id, discord_message_id FROM proposals
-    WHERE status = 'open' AND discord_message_id IS NOT NULL
+    WHERE status = 'open' AND discord_message_id IS NOT NULL AND discord_closed_at IS NULL
       AND (discord_synced_at IS NULL OR discord_synced_at <= datetime('now', ?))
   `).bind(`-${minAgeSeconds} seconds`).all();
   if (!polls.length) return 0;
@@ -6345,16 +6453,25 @@ async function syncProposalPolls(env, { minAgeSeconds = 0 } = {}) {
   return synced;
 }
 
-function formatProposalResult(p, yes, no) {
+function formatProposalResult(p, yes, no, ruleName) {
   const count = `${yes} yes · ${no} no`;
   const reopen = "It's shelved, and can be reopened from the app.";
+  const effect = {
+    add: ` **${ruleName}** is added to #pod_rules.`,
+    change: ` **${ruleName}** is updated in #pod_rules.`,
+    remove: ` **${ruleName}** is removed from #pod_rules.`,
+  }[p.kind === "rule" && p.rule_action] || "";
   let line;
-  if (p.status === "trial" || p.status === "adopted") {
-    line = `✅ **Passed** (${count}). It starts as a ${p.trial_games}-game trial, and becomes a house rule once those games are played.`;
+  if (p.status === "open") {
+    line = `🤝 **Tied** (${count}). It's settled by a team battle; the result will be posted here.`;
+  } else if (p.status === "adopted" || p.status === "trial") {
+    line = p.tie_winner === "yes" ? `⚔️ **Yes won the team battle**, so it passes.${effect}` : `✅ **Passed** (${count}).${effect}`;
+  } else if (p.tie_winner === "no") {
+    line = `⚔️ **No won the team battle**, so it doesn't pass. ${reopen}`;
   } else if (p.shelved_reason === "majority_no") {
-    line = `❌ **Rejected** (${count}). ${reopen}`;
+    line = `❌ **Didn't pass** (${count}). ${reopen}`;
   } else {
-    line = `⌛ **No majority in ${PROPOSAL_VOTING_DAYS} days** (${count}). ${reopen}`;
+    line = `⌛ **Nobody voted.** ${reopen}`;
   }
   return `**${p.title}**\n${line}`;
 }
@@ -6365,9 +6482,13 @@ function formatProposalResult(p, yes, no) {
 // cron).
 async function closeDecidedProposalPolls(env) {
   if (!env.POD_VOTE_KEY) return 0;
+  // Decided ones, plus ones whose deadline passed while tied (settle has
+  // already run, so an open one past its deadline is always a tie).
   const { results } = await env.DB.prepare(`
-    SELECT * FROM proposals
-    WHERE status != 'open' AND discord_message_id IS NOT NULL AND discord_closed_at IS NULL
+    SELECT p.*, r.name AS target_rule_name FROM proposals p
+    LEFT JOIN house_rules r ON r.id = p.rule_target_id
+    WHERE p.discord_message_id IS NOT NULL AND p.discord_closed_at IS NULL
+      AND (p.status != 'open' OR p.voting_closes_at <= datetime('now'))
   `).all();
   let closed = 0;
   for (const p of results) {
@@ -6377,7 +6498,7 @@ async function closeDecidedProposalPolls(env) {
     try {
       await podVoteCall(env, "close", {
         messageId: p.discord_message_id,
-        resultText: formatProposalResult(p, tally.yes || 0, tally.no || 0),
+        resultText: formatProposalResult(p, tally.yes || 0, tally.no || 0, p.rule_action === "add" ? p.rule_name : p.target_rule_name),
       });
     } catch (err) {
       console.error(`proposal ${p.id}: closing the poll failed: ${err.message}`);

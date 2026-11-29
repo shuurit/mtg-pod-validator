@@ -56,11 +56,11 @@ const FUNCTIONS = [
   "cleanProposalText", "cleanProposalPoints", "createProposal", "voteOnProposal", "reopenProposal",
   "podVoteCall", "sqlTimeMs", "proposalMembers", "formatProposalPollMessage", "buildProposalDiscordPost",
   "postProposalToDiscord", "syncProposalPolls", "formatProposalResult", "closeDecidedProposalPolls",
-  "runProposalPollSync",
+  "runProposalPollSync", "applyProposalRuleChange", "settleProposalTeamBattle",
 ];
 const CONSTANTS = [
   "APP_URL", "PROPOSAL_VOTING_DAYS", "PROPOSAL_TITLE_MAX", "PROPOSAL_POINT_MAX", "PROPOSAL_POINTS_PER_SIDE_MAX",
-  "FORMER_PLAYER", "POD_VOTE_TIMEOUT_MS", "DISCORD_MESSAGE_MAX",
+  "FORMER_PLAYER", "POD_VOTE_TIMEOUT_MS", "DISCORD_MESSAGE_MAX", "HOUSE_RULE_NAME_MAX",
 ];
 
 // A fake Tonk Tonk: polls by message id, each with its Discord voters.
@@ -70,6 +70,9 @@ function setup({ failCreate = false } = {}) {
   db.prepare(`INSERT INTO players (id, name, playgroup_user_id, discord_user_id, active) VALUES
     (1, 'Ana', 101, '9001', 1), (2, 'Ben', 102, '9002', 1), (3, 'Cy', 103, '9003', 1),
     (4, 'Dee', 104, NULL, 1), (5, 'Old', 105, '9005', 0)`).run();
+  db.prepare("UPDATE players SET is_admin = 1 WHERE id = 1").run();
+  db.prepare(`INSERT INTO house_rules (id, name, text, position, locked) VALUES
+    (1, 'Banned cards', 'Banned cards stay banned.', 1, 1), (2, 'Scooping', 'Scoop at sorcery speed.', 2, 0)`).run();
   const calls = [];
   const polls = new Map();
   let nextMessage = 700;
@@ -113,7 +116,7 @@ function setup({ failCreate = false } = {}) {
 }
 
 async function propose(t, playerId = 1, extra = {}) {
-  const body = { kind: "rule", title: "No more Sol Ring", out: ["Sol Ring is legal"], in: ["Sol Ring is banned"], ...extra };
+  const body = { kind: "rule", ruleAction: "add", ruleName: "Sol Ring", title: "No more Sol Ring", out: ["Sol Ring is legal"], in: ["Sol Ring is banned"], ...extra };
   const res = await t.ctx.createProposal(t.env, { playerId }, body);
   assert.ok(res.ok, res.error);
   await t.ctx.postProposalToDiscord(t.env, res.announce);
@@ -122,6 +125,8 @@ async function propose(t, playerId = 1, extra = {}) {
 // Objects made inside the vm context have its own Object prototype.
 const plain = v => JSON.parse(JSON.stringify(v));
 const row = (t, id) => t.db.prepare("SELECT * FROM proposals WHERE id = ?").get(id);
+// Moves a proposal's deadline into the past, as if its week ran out.
+const expire = (t, id) => t.db.prepare("UPDATE proposals SET voting_closes_at = datetime('now', '-1 minute') WHERE id = ?").run(id);
 const votes = (t, id) => t.db.prepare("SELECT player_id, vote FROM proposal_votes WHERE proposal_id = ? ORDER BY player_id").all(id).map(r => [r.player_id, r.vote]);
 
 test("a new proposal is posted as a poll in the vote channel and every active member is DMed", async () => {
@@ -131,7 +136,9 @@ test("a new proposal is posted as a poll in the vote channel and every active me
   assert.equal(create.headers["X-Pod-Vote-Key"], "k");
   assert.equal(create.body.question, "No more Sol Ring");
   assert.match(create.body.content, /\*\*Out:\*\*\n• Sol Ring is legal\n\*\*In:\*\*\n• Sol Ring is banned/);
-  assert.match(create.body.content, /3 of 4 active players voting Yes/);
+  assert.match(create.body.content, /New rule: \*\*Sol Ring\*\*/);
+  assert.match(create.body.content, /can't end early/);
+  assert.match(create.body.content, /more Yes than No passes it and a tie goes to a team battle/);
   assert.ok(create.body.durationHours >= 167 && create.body.durationHours <= 168);
 
   const p = row(t, id);
@@ -162,7 +169,7 @@ test("an over-long rule is trimmed to fit one Discord message", async () => {
   const content = t.calls.find(c => c.route === "create").body.content;
   assert.ok(content.length <= 2000, String(content.length));
   assert.match(content, /the rest is in the app/);
-  assert.match(content, /Voting closes <t:\d+:R>/);
+  assert.match(content, /Voting closes <t:\d+:F> \(<t:\d+:R>\)/);
 });
 
 test("an anonymous proposal gets no poll -- only DMs pointing at the app", async () => {
@@ -231,16 +238,37 @@ test("minAgeSeconds skips a poll that was just synced", async () => {
   assert.ok(!t.calls.some(c => c.route === "voters"));
 });
 
-test("a majority in Discord passes it, and the poll is ended with the result posted under it", async () => {
+test("a majority before the deadline doesn't end the vote early", async () => {
   const t = setup();
   const id = await propose(t);
   t.polls.get("700").yes = ["9001", "9002", "9003"];
   await t.ctx.runProposalPollSync(t.env);
+  const p = row(t, id);
+  assert.equal(p.status, "open");
+  assert.equal(p.discord_closed_at, null);
+  assert.equal(t.polls.get("700").closed, null);
+  // ...and people can still change their vote in Discord.
+  t.polls.get("700").yes = ["9001"];
+  t.polls.get("700").no = ["9002", "9003"];
+  await t.ctx.syncProposalPolls(t.env);
+  assert.deepEqual(votes(t, id), [[1, "yes"], [2, "no"], [3, "no"]]);
+});
+
+test("at the deadline more Yes than No adopts it, adds the rule, and closes the poll with the result", async () => {
+  const t = setup();
+  const id = await propose(t);
+  // Abstentions don't count: 2 yes, 1 no, 1 silent passes.
+  t.polls.get("700").yes = ["9001", "9002"];
+  t.polls.get("700").no = ["9003"];
+  expire(t, id);
+  await t.ctx.runProposalPollSync(t.env);
 
   const p = row(t, id);
-  assert.equal(p.status, "trial");
+  assert.equal(p.status, "adopted");
   assert.ok(p.discord_closed_at);
-  assert.match(t.polls.get("700").closed, /^\*\*No more Sol Ring\*\*\n✅ \*\*Passed\*\* \(3 yes · 0 no\)\. It starts as a 4-game trial/);
+  assert.equal(t.polls.get("700").closed, "**No more Sol Ring**\n✅ **Passed** (2 yes · 1 no). **Sol Ring** is added to #pod_rules.");
+  const rule = t.db.prepare("SELECT name, text, position, status, added_by_proposal_id FROM house_rules WHERE name = 'Sol Ring'").get();
+  assert.deepEqual({ ...rule }, { name: "Sol Ring", text: "Sol Ring is banned", position: 3, status: "active", added_by_proposal_id: id });
 
   // Closing again is a no-op.
   t.calls.length = 0;
@@ -248,23 +276,84 @@ test("a majority in Discord passes it, and the poll is ended with the result pos
   assert.ok(!t.calls.some(c => c.route === "close"));
 });
 
-test("a vote that runs out of time without a majority is shelved and its poll closed", async () => {
+test("a passed change edits the rule's text; a passed removal removes it; Banned cards can't be targeted", async () => {
+  const t = setup();
+  const locked = await t.ctx.createProposal(t.env, { playerId: 1 }, { kind: "rule", ruleAction: "remove", ruleTargetId: 1, title: "Unban stuff" });
+  assert.match(locked.error, /Banned cards can't be voted on/);
+
+  const change = await propose(t, 1, { ruleAction: "change", ruleTargetId: 2, ruleName: undefined, title: "Scoop any time", out: ["ignored"], in: ["Scoop at instant speed."] });
+  // Out is the rule as it stands, whatever the form sent.
+  assert.deepEqual(t.db.prepare("SELECT text FROM proposal_points WHERE proposal_id = ? AND side = 'out'").all(change).map(r => r.text), ["Scoop at sorcery speed."]);
+  t.polls.get("700").yes = ["9001"];
+  expire(t, change);
+  await t.ctx.runProposalPollSync(t.env);
+  assert.equal(t.db.prepare("SELECT text FROM house_rules WHERE id = 2").get().text, "Scoop at instant speed.");
+  assert.match(t.polls.get("700").closed, /\*\*Scooping\*\* is updated in #pod_rules/);
+
+  const remove = await propose(t, 1, { ruleAction: "remove", ruleTargetId: 2, ruleName: undefined, title: "No scooping rule", in: [] });
+  t.polls.get("701").yes = ["9001", "9002"];
+  expire(t, remove);
+  await t.ctx.runProposalPollSync(t.env);
+  assert.equal(t.db.prepare("SELECT status FROM house_rules WHERE id = 2").get().status, "removed");
+  assert.match(t.polls.get("701").closed, /\*\*Scooping\*\* is removed from #pod_rules/);
+});
+
+test("a rule proposal must say what it does to the rules", async () => {
+  const t = setup();
+  const base = { kind: "rule", title: "T", out: ["a"], in: ["b"] };
+  assert.match((await t.ctx.createProposal(t.env, { playerId: 1 }, base)).error, /adds a new rule, changes one, or removes one/);
+  assert.match((await t.ctx.createProposal(t.env, { playerId: 1 }, { ...base, ruleAction: "add" })).error, /short name/);
+  assert.match((await t.ctx.createProposal(t.env, { playerId: 1 }, { ...base, ruleAction: "add", ruleName: "scooping" })).error, /already a rule called/);
+  assert.match((await t.ctx.createProposal(t.env, { playerId: 1 }, { ...base, ruleAction: "change", ruleTargetId: 99 })).error, /Pick the rule/);
+});
+
+test("more No than Yes at the deadline doesn't pass; nobody voting expires it", async () => {
   const t = setup();
   const id = await propose(t);
-  t.polls.get("700").no = ["9001"];
-  t.db.prepare("UPDATE proposals SET voting_closes_at = datetime('now', '-1 minute') WHERE id = ?").run(id);
+  t.polls.get("700").yes = ["9001"];
+  t.polls.get("700").no = ["9002", "9003"];
+  expire(t, id);
   await t.ctx.runProposalPollSync(t.env);
-  assert.equal(row(t, id).status, "shelved");
-  assert.match(t.polls.get("700").closed, /⌛ \*\*No majority in 7 days\*\* \(0 yes · 1 no\)/);
+  assert.equal(row(t, id).shelved_reason, "majority_no");
+  assert.match(t.polls.get("700").closed, /❌ \*\*Didn't pass\*\* \(1 yes · 2 no\)/);
+  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM house_rules WHERE name = 'Sol Ring'").get().n, 0);
+
+  const quiet = await propose(t, 1, { ruleName: "Quiet" });
+  expire(t, quiet);
+  await t.ctx.runProposalPollSync(t.env);
+  assert.equal(row(t, quiet).shelved_reason, "expired");
+  assert.match(t.polls.get("701").closed, /Nobody voted/);
+});
+
+test("a tie waits for the team battle, which the admin records", async () => {
+  const t = setup();
+  const id = await propose(t);
+  t.polls.get("700").yes = ["9001"];
+  t.polls.get("700").no = ["9002"];
+  expire(t, id);
+  await t.ctx.runProposalPollSync(t.env);
+  assert.equal(row(t, id).status, "open");
+  assert.match(t.polls.get("700").closed, /🤝 \*\*Tied\*\* \(1 yes · 1 no\)\. It's settled by a team battle/);
+  const board = await t.ctx.computeProposalsData(t.env, { playerId: 1 });
+  assert.equal(board.proposals.find(p => p.id === id).awaitingTeamBattle, true);
+  // Voting has closed.
+  assert.equal((await t.ctx.voteOnProposal(t.env, { playerId: 4 }, { proposalId: id, vote: "yes" })).status, 409);
+
+  assert.equal((await t.ctx.settleProposalTeamBattle(t.env, { playerId: 2 }, { proposalId: id, winner: "yes" })).status, 403);
+  assert.ok((await t.ctx.settleProposalTeamBattle(t.env, { playerId: 1 }, { proposalId: id, winner: "yes" })).ok);
+  assert.equal(row(t, id).status, "adopted");
+  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM house_rules WHERE name = 'Sol Ring'").get().n, 1);
+  await t.ctx.closeDecidedProposalPolls(t.env);
+  assert.match(t.polls.get("700").closed, /⚔️ \*\*Yes won the team battle\*\*, so it passes\. \*\*Sol Ring\*\* is added/);
 });
 
 test("reopening a shelved proposal posts a fresh poll and DMs again", async () => {
   const t = setup();
   const id = await propose(t);
   t.polls.get("700").no = ["9001", "9002", "9003"];
+  expire(t, id);
   await t.ctx.runProposalPollSync(t.env);
   assert.equal(row(t, id).shelved_reason, "majority_no");
-  assert.match(t.polls.get("700").closed, /❌ \*\*Rejected\*\*/);
 
   const res = await t.ctx.reopenProposal(t.env, { playerId: 1 }, { proposalId: id });
   assert.equal(res.announce, id);

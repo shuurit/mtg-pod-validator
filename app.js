@@ -10340,6 +10340,9 @@ const proposalsUi = {
   view: "auto",       // "auto" | "inout" | "procon"
   filter: "active",   // "active" | "adopted" | "shelved"
   formKind: "rule",
+  // Rule proposals: "add" | "change" | "remove" -- what passing it does to
+  // the house rules in #pod_rules.
+  ruleAction: "add",
   busy: false,
   // Set for one render after this viewer's own vote passed a proposal, so
   // its card gets the foil pass once -- see .proposal-card.is-passing.
@@ -10353,13 +10356,13 @@ const proposalsUi = {
 const PROPOSAL_POINT_LIMIT = 8;
 const PROPOSAL_EMPTY = {
   active: ["No open proposals", "Propose a rule change or an idea and the pod can vote on it."],
-  adopted: ["No house rules yet", "A proposal becomes a house rule once it passes its trial."],
-  shelved: ["Nothing shelved", "Proposals that get a majority No, or no majority in a week, land here and can be reopened."],
+  adopted: ["No house rules yet", "A proposal becomes a house rule when its vote passes."],
+  shelved: ["Nothing shelved", "Proposals with more No than Yes when voting closes land here and can be reopened."],
 };
 
 function proposalsAwaitingMyVote() {
   if (!proposalsData) return 0;
-  return proposalsData.proposals.filter(p => p.status === "open" && !p.myVote).length;
+  return proposalsData.proposals.filter(p => p.status === "open" && !p.awaitingTeamBattle && !p.myVote).length;
 }
 
 function openProposalsTab(filter) {
@@ -10388,7 +10391,7 @@ function applyProposalsData(data) {
   const before = new Map((proposalsData ? proposalsData.proposals : []).map(p => [p.id, p.status]));
   proposalsData = data;
   for (const p of data.proposals) {
-    if (before.get(p.id) === "open" && p.status === "trial") proposalsUi.justPassed.add(p.id);
+    if (before.get(p.id) === "open" && (p.status === "adopted" || p.status === "trial")) proposalsUi.justPassed.add(p.id);
   }
   renderProposals();
   renderProposalsBadge();
@@ -10422,6 +10425,7 @@ function formatProposalDate(s) {
 }
 
 function proposalTimeline(p) {
+  if (p.status === "open" && p.awaitingTeamBattle) return "Voting closed tied";
   if (p.status === "open") {
     const closes = parseProposalTime(p.votingClosesAt);
     const days = closes ? Math.ceil((closes - Date.now()) / 86400000) : null;
@@ -10430,14 +10434,15 @@ function proposalTimeline(p) {
   }
   if (p.status === "trial") return `Trial since ${formatProposalDate(p.decidedAt)}`;
   if (p.status === "adopted") return `Adopted ${formatProposalDate(p.decidedAt)}`;
-  if (p.shelvedReason === "expired") return `Expired ${formatProposalDate(p.decidedAt)} · no majority`;
-  return `Shelved ${formatProposalDate(p.decidedAt)} · majority no`;
+  if (p.shelvedReason === "expired") return `Expired ${formatProposalDate(p.decidedAt)} · nobody voted`;
+  if (p.tieWinner === "no") return `Shelved ${formatProposalDate(p.decidedAt)} · lost the team battle`;
+  return `Shelved ${formatProposalDate(p.decidedAt)} · more No than Yes`;
 }
 
 function proposalStatusChip(p) {
   const chip = document.createElement("span");
   chip.className = `proposal-chip proposal-chip-${p.status}`;
-  chip.textContent = {
+  chip.textContent = p.awaitingTeamBattle ? "Tie · team battle" : {
     open: "Voting",
     trial: `Trial · ${p.trialGamesPlayed ?? 0} of ${p.trialGames} games`,
     adopted: "House rule",
@@ -10499,9 +10504,7 @@ function buildProposalTally(p) {
   }
   const text = document.createElement("span");
   text.className = "proposal-tally-text";
-  text.textContent = p.status === "open"
-    ? `${p.tally.yes} yes · ${p.tally.no} no · ${proposalsData.majority} decides`
-    : `${p.tally.yes} yes · ${p.tally.no} no`;
+  text.textContent = `${p.tally.yes} yes · ${p.tally.no} no`;
   wrap.appendChild(text);
   return wrap;
 }
@@ -10522,7 +10525,7 @@ function buildProposalCard(p) {
   meta.className = "proposal-meta";
   const kind = document.createElement("span");
   kind.className = "proposal-kind";
-  kind.textContent = p.kind === "rule" ? "Rule change" : "Idea";
+  kind.textContent = proposalKindLabel(p);
   meta.appendChild(kind);
   const bits = [p.proposedBy.name, proposalTimeline(p), p.appliesTo].filter(Boolean);
   meta.appendChild(document.createTextNode(bits.join(" · ")));
@@ -10547,14 +10550,16 @@ function buildProposalCard(p) {
   card.appendChild(cols);
 
   if (p.status === "open") card.appendChild(buildProposalPointAdder(p));
-  if (currentUser && currentUser.isAdmin && (p.status === "open" || p.status === "trial")) {
+  if (currentUser && currentUser.isAdmin && p.status === "trial") {
     card.appendChild(buildProposalTrialControl(p));
   }
 
   const foot = document.createElement("div");
   foot.className = "proposal-foot";
   foot.appendChild(buildProposalTally(p));
-  if (p.status === "open" && p.discordUrl) {
+  if (p.awaitingTeamBattle) {
+    foot.appendChild(buildProposalTeamBattle(p));
+  } else if (p.status === "open" && p.discordUrl) {
     foot.appendChild(buildProposalDiscordVote(p));
   } else if (p.status === "open") {
     const votes = document.createElement("div");
@@ -10585,6 +10590,40 @@ function buildProposalCard(p) {
   }
   card.appendChild(foot);
   return card;
+}
+
+// "New rule: Un-sets", "Changes: Proxies", "Removes: Scooping" -- what
+// passing it does to #pod_rules. Older rule proposals just say "Rule change".
+function proposalKindLabel(p) {
+  if (p.kind !== "rule") return "Idea";
+  if (p.ruleAction === "add") return `New rule: ${p.ruleName}`;
+  if (p.ruleAction === "change") return `Changes: ${p.ruleName || "a rule"}`;
+  if (p.ruleAction === "remove") return `Removes: ${p.ruleName || "a rule"}`;
+  return "Rule change";
+}
+
+// A vote that closed tied is settled by a team battle (the Voting rule).
+// The admin records the winner; everyone else sees that it's pending.
+function buildProposalTeamBattle(p) {
+  const wrap = document.createElement("div");
+  wrap.className = "proposal-votes";
+  if (!(currentUser && currentUser.isAdmin)) {
+    const note = document.createElement("span");
+    note.className = "proposal-my-vote";
+    note.textContent = "Waiting on the team battle";
+    wrap.appendChild(note);
+    return wrap;
+  }
+  for (const side of ["yes", "no"]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `proposal-vote proposal-vote-${side}`;
+    b.textContent = side === "yes" ? "Yes side won" : "No side won";
+    b.disabled = proposalsUi.busy;
+    b.addEventListener("click", () => proposalWrite("/team-battle", { proposalId: p.id, winner: side }));
+    wrap.appendChild(b);
+  }
+  return wrap;
 }
 
 // A proposal with a Discord poll is voted on only there (no API lets the
@@ -10736,7 +10775,7 @@ function renderProposals() {
   if (status && !proposalsUi.busy) {
     const n = proposalsAwaitingMyVote();
     status.hidden = false;
-    status.textContent = `${proposalsData.activeCount} active players · ${proposalsData.majority} decides · `
+    status.textContent = `${proposalsData.activeCount} active players · more Yes than No when voting closes passes · `
       + (n ? `${n} waiting on your vote` : "you're all caught up");
   }
 
@@ -10763,10 +10802,53 @@ function renderProposals() {
 
 // ---- the New proposal form ----
 
+// A rule proposal only writes the new rule (In): for a change or removal,
+// the rule as it stands is shown above and becomes Out on the server; a
+// removal has nothing to write at all.
 function proposalFormSides() {
-  return proposalsUi.formKind === "rule"
-    ? [["out", "What's out", "OUT", "The rule as it is now"], ["in", "What's in", "IN", "The new rule"]]
-    : [["pro", "Pros", "PRO", "A reason for it"], ["con", "Cons", "CON", "A reason against it"]];
+  if (proposalsUi.formKind !== "rule") {
+    return [["pro", "Pros", "PRO", "A reason for it"], ["con", "Cons", "CON", "A reason against it"]];
+  }
+  if (proposalsUi.ruleAction === "remove") return [];
+  return [["in", proposalsUi.ruleAction === "change" ? "The rule, changed" : "The new rule", "IN", "What the rule says"]];
+}
+
+// The house rules a proposal can change or remove (never a locked one,
+// like Banned cards).
+function votableHouseRules() {
+  return ((proposalsData && proposalsData.houseRules) || []).filter(r => !r.locked);
+}
+
+function renderProposalRuleFields() {
+  const fields = document.getElementById("proposal-rule-fields");
+  if (!fields) return;
+  fields.hidden = proposalsUi.formKind !== "rule";
+  const action = proposalsUi.ruleAction;
+  fields.querySelectorAll("[data-rule-action]").forEach(b => {
+    const on = b.dataset.ruleAction === action;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
+  document.getElementById("proposal-rule-name-field").hidden = action !== "add";
+  const targetField = document.getElementById("proposal-rule-target-field");
+  const select = document.getElementById("proposal-rule-target");
+  targetField.hidden = action === "add";
+  if (action !== "add" && !select.options.length) {
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "Pick a rule";
+    select.appendChild(blank);
+    for (const r of votableHouseRules()) {
+      const o = document.createElement("option");
+      o.value = String(r.id);
+      o.textContent = r.name;
+      select.appendChild(o);
+    }
+  }
+  const current = document.getElementById("proposal-rule-current");
+  const rule = action === "add" ? null : votableHouseRules().find(r => String(r.id) === select.value);
+  current.hidden = !rule;
+  current.textContent = rule ? `Now: ${rule.text}` : "";
 }
 
 function addProposalBulletInput(listEl, side, tag, placeholder, value) {
@@ -10818,9 +10900,10 @@ function renderProposalFormLists() {
   const hint = document.getElementById("proposal-kind-hint");
   if (hint) {
     hint.textContent = proposalsUi.formKind === "rule"
-      ? "What stops being the rule, and what replaces it."
+      ? "If it passes, #pod_rules is updated to match."
       : "Something new to try. Give reasons for and against.";
   }
+  renderProposalRuleFields();
   document.querySelectorAll("[data-proposal-kind]").forEach(b => {
     const on = b.dataset.proposalKind === proposalsUi.formKind;
     b.classList.toggle("active", on);
@@ -10837,6 +10920,9 @@ function showProposalForm(show) {
   if (show) {
     form.reset();
     proposalsUi.formKind = "rule";
+    proposalsUi.ruleAction = "add";
+    const select = document.getElementById("proposal-rule-target");
+    if (select) select.innerHTML = "";
     renderProposalFormLists();
     const err = document.getElementById("proposal-form-error");
     if (err) err.hidden = true;
@@ -10854,14 +10940,23 @@ function proposalFormPayload() {
     anonymous: document.getElementById("proposal-anonymous").checked,
     out: [], in: [], pro: [], con: [],
   };
+  if (payload.kind === "rule") {
+    payload.ruleAction = proposalsUi.ruleAction;
+    if (payload.ruleAction === "add") payload.ruleName = document.getElementById("proposal-rule-name").value.trim();
+    else payload.ruleTargetId = parseInt(document.getElementById("proposal-rule-target").value, 10) || null;
+  }
   document.querySelectorAll("#proposal-bullet-lists input").forEach(input => {
     const text = input.value.trim();
     if (text) payload[input.dataset.side].push(text);
   });
   let problem = null;
   if (!payload.title) problem = "Give it a title.";
-  else if (payload.kind === "rule" && (!payload.out.length || !payload.in.length)) {
-    problem = "A rule change needs at least one Out bullet and one In bullet.";
+  else if (payload.kind === "rule" && payload.ruleAction === "add" && !payload.ruleName) {
+    problem = "Give the new rule a short name.";
+  } else if (payload.kind === "rule" && payload.ruleAction !== "add" && !payload.ruleTargetId) {
+    problem = "Pick the rule this changes or removes.";
+  } else if (payload.kind === "rule" && payload.ruleAction !== "remove" && !payload.in.length) {
+    problem = "Write what the rule says.";
   } else if (payload.kind === "idea" && !payload.pro.length && !payload.con.length) {
     problem = "An idea needs at least one pro or con.";
   }
@@ -10924,6 +11019,13 @@ function initProposals() {
     renderProposalFormLists();
     recheckProposalForm();
   }));
+  document.querySelectorAll("[data-rule-action]").forEach(b => b.addEventListener("click", () => {
+    proposalsUi.ruleAction = b.dataset.ruleAction;
+    renderProposalFormLists();
+    recheckProposalForm();
+  }));
+  const ruleTarget = document.getElementById("proposal-rule-target");
+  if (ruleTarget) ruleTarget.addEventListener("change", renderProposalRuleFields);
   const newBtn = document.getElementById("proposals-new-btn");
   if (newBtn) newBtn.addEventListener("click", () => showProposalForm(true));
   const cancel = document.getElementById("proposal-cancel");
