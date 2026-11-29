@@ -57,6 +57,7 @@ const FUNCTIONS = [
   "podVoteCall", "sqlTimeMs", "proposalMembers", "formatProposalPollMessage", "buildProposalDiscordPost",
   "postProposalToDiscord", "syncProposalPolls", "formatProposalResult", "closeDecidedProposalPolls",
   "runProposalPollSync", "applyProposalRuleChange", "settleProposalTeamBattle",
+  "dueReminderStage", "runProposalReminders",
 ];
 const CONSTANTS = [
   "APP_URL", "PROPOSAL_VOTING_DAYS", "PROPOSAL_TITLE_MAX", "PROPOSAL_POINT_MAX", "PROPOSAL_POINTS_PER_SIDE_MAX",
@@ -64,7 +65,7 @@ const CONSTANTS = [
 ];
 
 // A fake Tonk Tonk: polls by message id, each with its Discord voters.
-function setup({ failCreate = false } = {}) {
+function setup({ failCreate = false, failRemind = false } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(fs.readFileSync(path.join(DIR, "schema.sql"), "utf8"));
   db.prepare(`INSERT INTO players (id, name, playgroup_user_id, discord_user_id, active) VALUES
@@ -91,6 +92,10 @@ function setup({ failCreate = false } = {}) {
       polls.get(body.messageId).closed = body.resultText;
       return [200, { ok: true, expired: true }];
     },
+    remind: body => {
+      if (failRemind) return [404, { error: "Not found" }];
+      return [200, { ok: true, sent: body.discordIds, failed: [] }];
+    },
     notify: body => [200, { ok: true, sent: body.discordIds.filter(id => id !== "9002"), failed: [{ discordId: "9002", error: "DMs closed" }] }],
   };
   const ctx = {
@@ -110,7 +115,8 @@ function setup({ failCreate = false } = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext([...CONSTANTS.map(constant), ...FUNCTIONS.map(source)].join("\n"), ctx);
+  const stages = RELAY.slice(RELAY.indexOf("const PROPOSAL_REMINDER_STAGES = ["), RELAY.indexOf("];", RELAY.indexOf("const PROPOSAL_REMINDER_STAGES = [")) + 2);
+  vm.runInContext([...CONSTANTS.map(constant), stages.replace(/^const /, "var "), ...FUNCTIONS.map(source)].join("\n"), ctx);
   const env = { DB: d1(db), POD_VOTE_KEY: "k" };
   return { ctx, env, db, calls, polls };
 }
@@ -378,4 +384,78 @@ test("a deleted poll stops being re-read but keeps its last votes", async () => 
   t.calls.length = 0;
   await t.ctx.syncProposalPolls(t.env, { minAgeSeconds: 60 });
   assert.ok(!t.calls.some(c => c.route === "voters"));
+});
+
+// Sets a proposal's deadline this many minutes from now.
+const closesIn = (t, id, minutes) => t.db.prepare(`UPDATE proposals SET voting_closes_at = datetime('now', '${minutes >= 0 ? "+" : ""}${minutes} minutes') WHERE id = ?`).run(id);
+const reminders = t => t.calls.filter(c => c.route === "remind");
+
+test("reminders go at 3 days, 1 day, 3 hours, 1 hour and 10 minutes, each once, only to members who haven't voted", async () => {
+  const t = setup();
+  const id = await propose(t);
+  t.polls.get("700").yes = ["9001"];
+
+  closesIn(t, id, 6 * 24 * 60);
+  assert.deepEqual(plain(await t.ctx.runProposalReminders(t.env)), []);
+
+  closesIn(t, id, 3 * 24 * 60 - 1);
+  assert.deepEqual(plain(await t.ctx.runProposalReminders(t.env)), [{ proposalId: id, stage: "3d", sent: 2, failed: 0 }]);
+  const r = reminders(t)[0].body;
+  // Ana voted in Discord (re-read first); Dee has no Discord; Old is inactive.
+  assert.deepEqual(r.discordIds, ["9002", "9003"]);
+  assert.equal(r.left, "3 days");
+  assert.equal(r.voteUrl, "https://discord.com/channels/1/1471954892682825849/700");
+  assert.equal(r.inDiscord, true);
+
+  // Same stage again: nothing.
+  assert.deepEqual(plain(await t.ctx.runProposalReminders(t.env)), []);
+  for (const [minutes, stage, left] of [[24 * 60 - 1, "1d", "1 day"], [179, "3h", "3 hours"], [59, "1h", "1 hour"], [9, "10m", "10 minutes"]]) {
+    closesIn(t, id, minutes);
+    assert.equal(plain(await t.ctx.runProposalReminders(t.env))[0].stage, stage);
+    assert.equal(reminders(t).at(-1).body.left, left);
+  }
+  assert.equal(reminders(t).length, 5);
+
+  // Closed: no more.
+  closesIn(t, id, -1);
+  assert.deepEqual(plain(await t.ctx.runProposalReminders(t.env)), []);
+});
+
+test("someone who votes in Discord right before a reminder doesn't get it", async () => {
+  const t = setup();
+  const id = await propose(t);
+  closesIn(t, id, 59);
+  t.polls.get("700").yes = ["9001", "9002"];
+  t.polls.get("700").no = ["9003"];
+  // Everyone linked has voted: the stage is recorded with nobody to DM.
+  assert.deepEqual(plain(await t.ctx.runProposalReminders(t.env)), [{ proposalId: id, stage: "1h", sent: 0, failed: 0 }]);
+  assert.equal(reminders(t).length, 0);
+});
+
+test("a missed stage is skipped, not sent late", async () => {
+  const t = setup();
+  const id = await propose(t);
+  closesIn(t, id, 50);
+  assert.equal(plain(await t.ctx.runProposalReminders(t.env))[0].stage, "1h");
+  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM proposal_reminders WHERE proposal_id = ?").get(id).n, 1);
+});
+
+test("a failed reminder isn't recorded, so the next minute retries it", async () => {
+  const t = setup({ failRemind: true });
+  const id = await propose(t);
+  closesIn(t, id, 179);
+  assert.deepEqual(plain(await t.ctx.runProposalReminders(t.env)), []);
+  assert.equal(t.db.prepare("SELECT COUNT(*) n FROM proposal_reminders").get().n, 0);
+  assert.equal(reminders(t).length, 1);
+});
+
+test("an anonymous vote's reminders point at the app", async () => {
+  const t = setup();
+  const id = await propose(t, 1, { anonymous: true });
+  closesIn(t, id, 9);
+  await t.ctx.runProposalReminders(t.env);
+  const r = reminders(t)[0].body;
+  assert.equal(r.inDiscord, false);
+  assert.equal(r.voteUrl, t.ctx.APP_URL);
+  assert.deepEqual(r.discordIds, ["9001", "9002", "9003"]);
 });

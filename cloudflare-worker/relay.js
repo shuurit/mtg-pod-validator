@@ -122,6 +122,7 @@
  *              Commander Spellbook (POST /deck-builder/combos)
  * Cron:        hourly (wrangler.toml [triggers]) -- refreshDeckSnapshots, the Decks
  *              tab's stored deck copies
+ *              every minute -- runProposalReminders, vote-deadline reminder DMs
  *              every 5 minutes -- runProposalPollSync, the Discord proposal polls
  *                (and, at most every 30 minutes, the #pod_rules mirror)
  * Bindings:    KV namespace bound as DECK_CACHE
@@ -6167,6 +6168,7 @@ async function reopenProposal(env, session, body) {
   }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM proposal_votes WHERE proposal_id = ?").bind(p.id),
+    env.DB.prepare("DELETE FROM proposal_reminders WHERE proposal_id = ?").bind(p.id),
     env.DB.prepare(`
       UPDATE proposals SET status = 'open', shelved_reason = NULL, decided_at = NULL,
         trial_after_game_id = NULL, reopen_count = reopen_count + 1,
@@ -6395,13 +6397,14 @@ async function postProposalToDiscord(env, proposalId) {
 // linked player are skipped -- they show in Discord's count but not the
 // app's. Only rows that changed are written. minAgeSeconds skips polls
 // synced more recently than that.
-async function syncProposalPolls(env, { minAgeSeconds = 0 } = {}) {
+async function syncProposalPolls(env, { minAgeSeconds = 0, onlyId = null } = {}) {
   if (!env.POD_VOTE_KEY) return 0;
   const { results: polls } = await env.DB.prepare(`
     SELECT id, discord_message_id FROM proposals
     WHERE status = 'open' AND discord_message_id IS NOT NULL AND discord_closed_at IS NULL
       AND (discord_synced_at IS NULL OR discord_synced_at <= datetime('now', ?))
-  `).bind(`-${minAgeSeconds} seconds`).all();
+      AND (? IS NULL OR id = ?)
+  `).bind(`-${minAgeSeconds} seconds`, onlyId, onlyId).all();
   if (!polls.length) return 0;
 
   const { results: linked } = await env.DB.prepare(
@@ -6663,6 +6666,77 @@ async function handleDebugPodRules(env) {
       ...rules.map(r => ({ rule: r.name, locked: !!r.locked, content: renderHouseRule(r), posted: !!r.discord_message_id && r.discord_content === renderHouseRule(r) })),
     ],
   }, 200, { "Cache-Control": "no-store" });
+}
+
+// ---------- Deadline reminders ----------
+// Every minute: for each open vote that's close to its deadline, DM the
+// active members who haven't voted yet -- 3 days, 1 day, 3 hours, 1 hour
+// and 10 minutes before it closes, each once (proposal_reminders). Only the
+// stage that's due now is sent: one the cron missed is skipped, never sent
+// late on top of a newer one. A polled vote's voters are re-read from
+// Discord first, so nobody who just voted there gets one. Through
+// archidekt-trading-app's /api/internal/pod-vote/remind; a failed call
+// isn't recorded, so it's retried the next minute.
+const PROPOSAL_REMINDER_STAGES = [
+  { stage: "10m", minutes: 10, left: "10 minutes" },
+  { stage: "1h", minutes: 60, left: "1 hour" },
+  { stage: "3h", minutes: 180, left: "3 hours" },
+  { stage: "1d", minutes: 1440, left: "1 day" },
+  { stage: "3d", minutes: 4320, left: "3 days" },
+];
+
+function dueReminderStage(minutesLeft) {
+  if (minutesLeft <= 0) return null;
+  return PROPOSAL_REMINDER_STAGES.find(s => minutesLeft <= s.minutes) || null;
+}
+
+async function runProposalReminders(env, now = Date.now()) {
+  if (!env.POD_VOTE_KEY) return [];
+  const { results: open } = await env.DB.prepare(`
+    SELECT id, title, voting_closes_at, discord_url, discord_message_id FROM proposals
+    WHERE status = 'open' AND voting_closes_at > datetime('now') AND voting_closes_at <= datetime('now', '+3 days', '+1 minute')
+  `).all();
+  const done = [];
+  for (const p of open) {
+    const closesMs = sqlTimeMs(p.voting_closes_at);
+    const due = dueReminderStage((closesMs - now) / 60000);
+    if (!due) continue;
+    const already = await env.DB.prepare("SELECT 1 AS x FROM proposal_reminders WHERE proposal_id = ? AND stage = ?").bind(p.id, due.stage).first();
+    if (already) continue;
+
+    if (p.discord_message_id) {
+      await syncProposalPolls(env, { onlyId: p.id }).catch(err => console.error(`proposal ${p.id}: pre-reminder sync failed: ${err.message}`));
+    }
+    const { results: waiting } = await env.DB.prepare(`
+      SELECT pl.discord_user_id FROM players pl
+      WHERE pl.active = 1 AND pl.playgroup_user_id IS NOT NULL AND pl.discord_user_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM proposal_votes v WHERE v.proposal_id = ? AND v.player_id = pl.id)
+    `).bind(p.id).all();
+
+    let sent = 0;
+    let failed = 0;
+    if (waiting.length) {
+      try {
+        const result = await podVoteCall(env, "remind", {
+          discordIds: waiting.map(w => w.discord_user_id),
+          title: p.title,
+          voteUrl: p.discord_url || APP_URL,
+          closesAtUnix: Math.floor(closesMs / 1000),
+          inDiscord: !!p.discord_url,
+          left: due.left,
+        });
+        sent = (result.sent || []).length;
+        failed = (result.failed || []).length;
+      } catch (err) {
+        console.error(`proposal ${p.id}: ${due.stage} reminder failed, retrying next minute: ${err.message}`);
+        continue;
+      }
+    }
+    await env.DB.prepare("INSERT OR IGNORE INTO proposal_reminders (proposal_id, stage, sent, failed) VALUES (?, ?, ?, ?)")
+      .bind(p.id, due.stage, sent, failed).run();
+    done.push({ proposalId: p.id, stage: due.stage, sent, failed });
+  }
+  return done;
 }
 
 // The 5-minute cron: catch up every poll's votes, settle, close what's
@@ -6947,6 +7021,10 @@ export default {
   // copies fresh (refreshDeckSnapshots); every 5 minutes, sync the Discord
   // proposal polls (runProposalPollSync).
   async scheduled(event, env, ctx) {
+    if (event.cron === "* * * * *") {
+      ctx.waitUntil(runProposalReminders(env).catch(err => console.error(`proposal reminders failed: ${err.message}`)));
+      return;
+    }
     if (event.cron === "*/5 * * * *") {
       ctx.waitUntil(runProposalPollSync(env).catch(err => console.error(`proposal poll sync failed: ${err.message}`)));
       return;

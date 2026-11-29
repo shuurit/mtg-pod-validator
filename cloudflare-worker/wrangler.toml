@@ -22,5 +22,7 @@ binding = "AI"
 # copy more than a day old even if nobody's looked at it.
 # Every 5 minutes: syncProposalPolls copies votes from the Discord vote
 # channel's proposal polls into the app, and ends a poll once it's decided.
+# Every minute: runProposalReminders DMs members who haven't voted as a
+# deadline nears (3 days, 1 day, 3 hours, 1 hour, 10 minutes before).
 [triggers]
-crons = ["23 * * * *", "*/5 * * * *"]
+crons = ["23 * * * *", "*/5 * * * *", "* * * * *"]
