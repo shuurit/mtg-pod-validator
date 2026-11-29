@@ -5758,12 +5758,12 @@ async function handlePlayerActiveWrite(request, env, session) {
 // House rules and ideas the pod votes on. A proposal is decided by a
 // majority of active players -- floor(n / 2) + 1, so 4 of 6 -- and never
 // by hand: settleProposals applies every transition (majority yes -> trial,
-// majority no or 14 days without a majority -> shelved, trial games played
+// majority no or 7 days without a majority -> shelved, trial games played
 // -> adopted) on every read and after every vote. Non-anonymous proposals
 // are voted on as polls in the Discord vote channel instead of in the app
 // -- see "Pod Proposals in the Discord vote channel" below.
 
-const PROPOSAL_VOTING_DAYS = 14;
+const PROPOSAL_VOTING_DAYS = 7;
 const PROPOSAL_TITLE_MAX = 120;
 const PROPOSAL_POINT_MAX = 200;
 const PROPOSAL_POINTS_PER_SIDE_MAX = 8;
@@ -6069,8 +6069,8 @@ async function addProposalPoint(env, session, body) {
   return { ok: true };
 }
 
-// A shelved proposal gets a fresh vote: votes cleared, bullets kept, a new
-// 14 days. Only whoever posted it, or the admin, so one person can't keep
+// A shelved proposal gets a fresh vote: votes cleared, bullets kept, another
+// 7 days. Only whoever posted it, or the admin, so one person can't keep
 // reopening someone else's rejected idea.
 async function reopenProposal(env, session, body) {
   const p = await loadProposal(env, body.proposalId);

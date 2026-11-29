@@ -407,7 +407,7 @@ CREATE TABLE proposals (
   shelved_reason TEXT CHECK (shelved_reason IN ('majority_no', 'expired')),
   proposed_by_player_id INTEGER NOT NULL REFERENCES players(id),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  -- 14 days after posting (or reopening). A proposal still open past this
+  -- 7 days after posting (or reopening). A proposal still open past this
   -- with no majority is shelved as 'expired' the next time it's read.
   voting_closes_at TEXT NOT NULL,
   decided_at TEXT,
