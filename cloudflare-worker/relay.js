@@ -6454,6 +6454,96 @@ async function syncPodRulesChannel(env, { force = false } = {}) {
   return true;
 }
 
+// ---------- #pod_rules: one bot message per house rule ----------
+// house_rules is the source of truth; publishPodRules makes the channel
+// match it -- posts a rule that has no message yet, edits one whose text
+// no longer matches, deletes one that was removed -- through
+// archidekt-trading-app's /api/internal/pod-rules/{post,edit,delete}.
+// Rules show as bullets with a short bold name, never a number, so a
+// removal never renumbers anything. Off until
+// pod_rules_channel.publishing = 1 (set once the first post's text was
+// approved); safe to run every cron tick, since with nothing to change it
+// makes no Discord calls.
+const POD_RULES_HEADER = "📜 **Pod Rules**\nKept up to date by the pod app: a rule is only added, changed or removed by a pod vote.";
+
+function renderHouseRule(rule) {
+  return `• **${rule.name}:** ${rule.text}`;
+}
+
+async function podRulesCall(env, route, body) {
+  const res = await fetch(`${ARCHIDEKT_TRADING_APP_BASE_URL}/api/internal/pod-rules/${route}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Pod-Vote-Key": env.POD_VOTE_KEY },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(POD_VOTE_TIMEOUT_MS),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(`pod-rules/${route} failed: HTTP ${res.status} ${data.error || ""}`.trim());
+    err.gone = !!data.gone;
+    throw err;
+  }
+  return data;
+}
+
+// Returns what it did, for the log. Stops at the first failure so the
+// channel never gets rules out of order; the next tick picks up from there.
+async function publishPodRules(env) {
+  if (!env.POD_VOTE_KEY) return null;
+  const channel = await env.DB.prepare("SELECT publishing, header_message_id FROM pod_rules_channel WHERE id = 1").first();
+  if (!channel || !channel.publishing) return null;
+  const done = { posted: 0, edited: 0, deleted: 0 };
+
+  if (!channel.header_message_id) {
+    const posted = await podRulesCall(env, "post", { content: POD_RULES_HEADER });
+    await env.DB.prepare("UPDATE pod_rules_channel SET header_message_id = ? WHERE id = 1").bind(posted.messageId).run();
+    done.posted++;
+  }
+
+  const { results: rules } = await env.DB.prepare("SELECT * FROM house_rules ORDER BY position, id").all();
+  for (const rule of rules) {
+    if (rule.status === "removed") {
+      if (!rule.discord_message_id) continue;
+      await podRulesCall(env, "delete", { messageId: rule.discord_message_id });
+      await env.DB.prepare("UPDATE house_rules SET discord_message_id = NULL, discord_content = NULL WHERE id = ?").bind(rule.id).run();
+      done.deleted++;
+      continue;
+    }
+    const content = renderHouseRule(rule);
+    if (rule.discord_message_id && rule.discord_content === content) continue;
+    if (rule.discord_message_id) {
+      try {
+        await podRulesCall(env, "edit", { messageId: rule.discord_message_id, content });
+        await env.DB.prepare("UPDATE house_rules SET discord_content = ? WHERE id = ?").bind(content, rule.id).run();
+        done.edited++;
+        continue;
+      } catch (err) {
+        // Its message was deleted by hand: post it again below.
+        if (!err.gone) throw err;
+      }
+    }
+    const posted = await podRulesCall(env, "post", { content });
+    await env.DB.prepare("UPDATE house_rules SET discord_message_id = ?, discord_content = ? WHERE id = ?")
+      .bind(posted.messageId, content, rule.id).run();
+    done.posted++;
+  }
+  return done;
+}
+
+// GET /debug/pod-rules -- every message publishPodRules would post, in
+// order, and whether it's already in the channel. Posts nothing.
+async function handleDebugPodRules(env) {
+  const channel = await env.DB.prepare("SELECT publishing, header_message_id FROM pod_rules_channel WHERE id = 1").first();
+  const { results: rules } = await env.DB.prepare("SELECT * FROM house_rules WHERE status = 'active' ORDER BY position, id").all();
+  return jsonResponse({
+    publishing: !!(channel && channel.publishing),
+    messages: [
+      { content: POD_RULES_HEADER, posted: !!(channel && channel.header_message_id) },
+      ...rules.map(r => ({ rule: r.name, locked: !!r.locked, content: renderHouseRule(r), posted: !!r.discord_message_id && r.discord_content === renderHouseRule(r) })),
+    ],
+  }, 200, { "Cache-Control": "no-store" });
+}
+
 // The 5-minute cron: catch up every poll's votes, settle, close what's
 // decided -- so a poll ends on time even if nobody opens the app.
 async function runProposalPollSync(env) {
@@ -6464,6 +6554,7 @@ async function runProposalPollSync(env) {
   // Its own failure (say, the rules channel unreadable) never holds up
   // the vote sync above.
   await syncPodRulesChannel(env).catch(err => console.error(`#pod_rules sync failed: ${err.message}`));
+  await publishPodRules(env).catch(err => console.error(`#pod_rules publish failed: ${err.message}`));
 }
 
 // GET /debug/proposal-discord?id=N -- what postProposalToDiscord would post
@@ -6678,6 +6769,10 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/seasons/close") {
       return handleSeasonClose(request, env, ctx, session);
+    }
+
+    if (request.method === "GET" && url.pathname === "/debug/pod-rules") {
+      return handleDebugPodRules(env);
     }
 
     if (request.method === "GET" && url.pathname === "/debug/proposal-discord") {

@@ -97,6 +97,7 @@ function setup({ failCreate = false } = {}) {
     ARCHIDEKT_TRADING_APP_BASE_URL: "https://trading.example",
     // The #pod_rules mirror has its own test (pod-rules-mirror-relay.test.js).
     syncPodRulesChannel: async () => false,
+    publishPodRules: async () => null,
     fetch: async (url, init) => {
       const route = url.replace("https://trading.example/api/internal/pod-vote/", "");
       const body = JSON.parse(init.body);

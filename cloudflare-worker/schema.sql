@@ -458,7 +458,12 @@ CREATE TABLE pod_rules_channel (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   channel_id TEXT NOT NULL,
   bot_user_id TEXT NOT NULL,
-  synced_at TEXT NOT NULL
+  synced_at TEXT NOT NULL,
+  -- 1 once house_rules may be posted to the channel (publishPodRules);
+  -- set by hand after the first post's text was approved.
+  publishing INTEGER NOT NULL DEFAULT 0,
+  -- The bot's "Pod Rules" header message above the rules.
+  header_message_id TEXT
 );
 
 CREATE TABLE pod_rules_messages (
@@ -474,6 +479,31 @@ CREATE TABLE pod_rules_messages (
   pinned INTEGER NOT NULL DEFAULT 0,
   created_at TEXT,
   edited_at TEXT
+);
+
+-- The pod's house rules, one bot message each in #pod_rules (see
+-- publishPodRules in relay.js). Shown as bullets with a short bold name
+-- ("Scooping"), never a number, so removing one never renumbers the rest;
+-- id is internal only. Imported 2026-11-29 from the channel's original
+-- single message (migration_2026_11_house_rules.sql).
+--   locked: can't be voted on (Banned cards, per the Voting rule).
+--   status 'removed': its message is deleted; the row stays as history.
+--   discord_content: exactly what its message says now -- when the
+--     rendered rule differs, publishPodRules edits the message.
+--   *_by_proposal_id: the vote that added, last changed, or removed it.
+CREATE TABLE house_rules (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+  discord_message_id TEXT,
+  discord_content TEXT,
+  added_by_proposal_id INTEGER REFERENCES proposals(id),
+  changed_by_proposal_id INTEGER REFERENCES proposals(id),
+  removed_by_proposal_id INTEGER REFERENCES proposals(id),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Who was DMed about a proposal's vote, and who couldn't be (usually DMs
