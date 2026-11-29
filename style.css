@@ -6085,6 +6085,24 @@ a.proposal-vote-discord:focus-visible { outline: 2px solid var(--accent); outlin
   accent-color: var(--accent);
 }
 .proposal-check-hint { color: var(--muted); font-size: 0.8rem; }
+/* Rule proposals: what passing it does to #pod_rules
+   (renderProposalRuleFields). Hidden for ideas. */
+.proposal-rule-fields { display: grid; gap: 12px; }
+.proposal-rule-fields[hidden],
+.proposal-field[hidden],
+.proposal-rule-current[hidden] { display: none; }
+.proposal-field select { width: 100%; }
+/* The rule as it stands, above the changed text. */
+.proposal-rule-current {
+  margin: 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-accent);
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
 .proposal-form-error {
   margin: 0;
   color: var(--bad);

@@ -389,11 +389,13 @@ CREATE TABLE live_table (
 
 -- Pod Proposals: house rules and ideas the pod votes on (see GET/POST
 -- /proposals in relay.js). kind decides how the app lays the bullets out:
--- a rule change reads as Out -> In, an idea as Pros & Cons. Status moves
--- open -> trial -> adopted, or open -> shelved, and a shelved proposal can
--- be reopened (back to open, votes cleared). Every transition after a vote
--- is decided by a majority of active players (see settleProposal), never
--- set by hand -- except trial_games, which only the admin changes.
+-- a rule change reads as Out -> In, an idea as Pros & Cons. Per the pod's
+-- Voting rule, a vote is decided only when it closes (voting_closes_at),
+-- never early: more Yes than No among the votes cast moves it straight to
+-- adopted, more No to shelved, and a tie waits for the admin to record a
+-- team battle's winner (tie_winner). A shelved proposal can be reopened
+-- (back to open, votes cleared). See settleProposals. ('trial' is no
+-- longer entered -- trials are off for now -- but stays valid for history.)
 CREATE TABLE proposals (
   id INTEGER PRIMARY KEY,
   kind TEXT NOT NULL CHECK (kind IN ('rule', 'idea')),
@@ -407,8 +409,9 @@ CREATE TABLE proposals (
   shelved_reason TEXT CHECK (shelved_reason IN ('majority_no', 'expired')),
   proposed_by_player_id INTEGER NOT NULL REFERENCES players(id),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  -- 7 days after posting (or reopening). A proposal still open past this
-  -- with no majority is shelved as 'expired' the next time it's read.
+  -- 7 days after posting (or reopening). The vote is decided the first
+  -- time it's read after this; with no votes at all it's shelved as
+  -- 'expired'.
   voting_closes_at TEXT NOT NULL,
   decided_at TEXT,
   trial_games INTEGER NOT NULL DEFAULT 4,
@@ -433,7 +436,17 @@ CREATE TABLE proposals (
   discord_message_id TEXT,
   discord_url TEXT,
   discord_synced_at TEXT,
-  discord_closed_at TEXT
+  discord_closed_at TEXT,
+  -- What a kind 'rule' proposal does to house_rules when it passes
+  -- (applyProposalRuleChange in relay.js): 'add' a new rule named
+  -- rule_name, 'change' rule rule_target_id's text, or 'remove' it. The new
+  -- text is the proposal's In bullets. NULL for ideas.
+  rule_action TEXT CHECK (rule_action IN ('add', 'change', 'remove')),
+  rule_target_id INTEGER REFERENCES house_rules(id),
+  rule_name TEXT,
+  -- A vote that closes tied is settled by a team battle (the Voting
+  -- rule); the admin records which side won.
+  tie_winner TEXT CHECK (tie_winner IN ('yes', 'no'))
 );
 
 -- Every bullet on a proposal. side 'out'/'in' are the proposer's own rule
@@ -447,6 +460,64 @@ CREATE TABLE proposal_points (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX idx_proposal_points_proposal ON proposal_points(proposal_id);
+
+-- A copy of the Discord #pod_rules channel, refreshed by
+-- syncPodRulesChannel (relay.js) through archidekt-trading-app's
+-- /api/internal/pod-rules/list -- what the house rules there say, and which
+-- message holds each. Only messages the bot wrote (author_is_this_bot) can
+-- ever be edited or deleted by it. pod_rules_channel is its one-row header:
+-- the channel, the bot's own Discord id, and when it was last read.
+CREATE TABLE pod_rules_channel (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  channel_id TEXT NOT NULL,
+  bot_user_id TEXT NOT NULL,
+  synced_at TEXT NOT NULL,
+  -- 1 once house_rules may be posted to the channel (publishPodRules);
+  -- set by hand after the first post's text was approved.
+  publishing INTEGER NOT NULL DEFAULT 0,
+  -- The bot's "Pod Rules" header message above the rules.
+  header_message_id TEXT
+);
+
+CREATE TABLE pod_rules_messages (
+  message_id TEXT PRIMARY KEY,
+  position INTEGER NOT NULL,
+  author_id TEXT,
+  author_name TEXT,
+  author_is_bot INTEGER NOT NULL DEFAULT 0,
+  author_is_this_bot INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL,
+  embeds_json TEXT NOT NULL DEFAULT '[]',
+  attachments INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT,
+  edited_at TEXT
+);
+
+-- The pod's house rules, one bot message each in #pod_rules (see
+-- publishPodRules in relay.js). Shown as bullets with a short bold name
+-- ("Scooping"), never a number, so removing one never renumbers the rest;
+-- id is internal only. Imported 2026-11-29 from the channel's original
+-- single message (migration_2026_11_house_rules.sql).
+--   locked: can't be voted on (Banned cards, per the Voting rule).
+--   status 'removed': its message is deleted; the row stays as history.
+--   discord_content: exactly what its message says now -- when the
+--     rendered rule differs, publishPodRules edits the message.
+--   *_by_proposal_id: the vote that added, last changed, or removed it.
+CREATE TABLE house_rules (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  locked INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+  discord_message_id TEXT,
+  discord_content TEXT,
+  added_by_proposal_id INTEGER REFERENCES proposals(id),
+  changed_by_proposal_id INTEGER REFERENCES proposals(id),
+  removed_by_proposal_id INTEGER REFERENCES proposals(id),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 -- Who was DMed about a proposal's vote, and who couldn't be (usually DMs
 -- from server members turned off). Replaced each time it's announced.
