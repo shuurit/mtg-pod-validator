@@ -10354,7 +10354,7 @@ const PROPOSAL_POINT_LIMIT = 8;
 const PROPOSAL_EMPTY = {
   active: ["No open proposals", "Propose a rule change or an idea and the pod can vote on it."],
   adopted: ["No house rules yet", "A proposal becomes a house rule once it passes its trial."],
-  shelved: ["Nothing shelved", "Proposals that get a majority No, or no majority in 14 days, land here and can be reopened."],
+  shelved: ["Nothing shelved", "Proposals that get a majority No, or no majority in a week, land here and can be reopened."],
 };
 
 function proposalsAwaitingMyVote() {

@@ -129,7 +129,7 @@ test("a new proposal is posted as a poll in the vote channel and every active me
   assert.equal(create.body.question, "No more Sol Ring");
   assert.match(create.body.content, /\*\*Out:\*\*\n• Sol Ring is legal\n\*\*In:\*\*\n• Sol Ring is banned/);
   assert.match(create.body.content, /3 of 4 active players voting Yes/);
-  assert.ok(create.body.durationHours >= 335 && create.body.durationHours <= 336);
+  assert.ok(create.body.durationHours >= 167 && create.body.durationHours <= 168);
 
   const p = row(t, id);
   assert.equal(p.discord_message_id, "700");
@@ -252,7 +252,7 @@ test("a vote that runs out of time without a majority is shelved and its poll cl
   t.db.prepare("UPDATE proposals SET voting_closes_at = datetime('now', '-1 minute') WHERE id = ?").run(id);
   await t.ctx.runProposalPollSync(t.env);
   assert.equal(row(t, id).status, "shelved");
-  assert.match(t.polls.get("700").closed, /⌛ \*\*No majority in 14 days\*\* \(0 yes · 1 no\)/);
+  assert.match(t.polls.get("700").closed, /⌛ \*\*No majority in 7 days\*\* \(0 yes · 1 no\)/);
 });
 
 test("reopening a shelved proposal posts a fresh poll and DMs again", async () => {
