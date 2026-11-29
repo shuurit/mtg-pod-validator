@@ -10554,7 +10554,9 @@ function buildProposalCard(p) {
   const foot = document.createElement("div");
   foot.className = "proposal-foot";
   foot.appendChild(buildProposalTally(p));
-  if (p.status === "open") {
+  if (p.status === "open" && p.discordUrl) {
+    foot.appendChild(buildProposalDiscordVote(p));
+  } else if (p.status === "open") {
     const votes = document.createElement("div");
     votes.className = "proposal-votes";
     for (const v of ["yes", "no"]) {
@@ -10583,6 +10585,30 @@ function buildProposalCard(p) {
   }
   card.appendChild(foot);
   return card;
+}
+
+// A proposal with a Discord poll is voted on only there (no API lets the
+// app vote in a poll for someone), so its card links to the poll instead
+// of Yes/No. The relay copies the poll's voters back in (syncProposalPolls
+// in relay.js), which is where the tally and myVote come from -- up to a
+// few minutes behind the poll itself.
+function buildProposalDiscordVote(p) {
+  const wrap = document.createElement("div");
+  wrap.className = "proposal-votes";
+  if (p.myVote) {
+    const mine = document.createElement("span");
+    mine.className = `proposal-my-vote is-${p.myVote}`;
+    mine.textContent = `You voted ${p.myVote === "yes" ? "Yes" : "No"}`;
+    wrap.appendChild(mine);
+  }
+  const link = document.createElement("a");
+  link.className = "proposal-vote proposal-vote-discord";
+  link.href = p.discordUrl;
+  link.target = "_blank";
+  link.rel = "noopener";
+  link.textContent = p.myVote ? "Change in Discord" : "Vote in Discord";
+  wrap.appendChild(link);
+  return wrap;
 }
 
 // "+ Pro" / "+ Con" under an open proposal. Only pros and cons can be

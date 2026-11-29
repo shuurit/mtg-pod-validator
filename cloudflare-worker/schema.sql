@@ -416,7 +416,24 @@ CREATE TABLE proposals (
   -- games logged after it. An id, not a timestamp, so it can't be thrown by
   -- played_at formats.
   trial_after_game_id INTEGER,
-  reopen_count INTEGER NOT NULL DEFAULT 0
+  reopen_count INTEGER NOT NULL DEFAULT 0,
+  -- The proposal's native poll in the Discord vote channel, posted through
+  -- archidekt-trading-app's Tonk Tonk bot (see postProposalToDiscord in
+  -- relay.js). Set for every non-anonymous proposal posted once POD_VOTE_KEY
+  -- is configured; a proposal with a poll is voted on only in Discord, and
+  -- syncProposalPolls copies the poll's voters into proposal_votes.
+  -- Anonymous proposals never get one (a Discord poll shows who voted), so
+  -- they keep voting in the app. All five are cleared when a proposal is
+  -- reopened, which posts a fresh poll.
+  --   discord_url: the jump link to the poll message.
+  --   discord_synced_at: when the poll's voters were last read.
+  --   discord_closed_at: when the poll was ended and the result posted
+  --     under it, once the proposal was decided.
+  discord_channel_id TEXT,
+  discord_message_id TEXT,
+  discord_url TEXT,
+  discord_synced_at TEXT,
+  discord_closed_at TEXT
 );
 
 -- Every bullet on a proposal. side 'out'/'in' are the proposer's own rule
@@ -430,6 +447,17 @@ CREATE TABLE proposal_points (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX idx_proposal_points_proposal ON proposal_points(proposal_id);
+
+-- Who was DMed about a proposal's vote, and who couldn't be (usually DMs
+-- from server members turned off). Replaced each time it's announced.
+CREATE TABLE proposal_notifications (
+  proposal_id INTEGER NOT NULL REFERENCES proposals(id),
+  player_id INTEGER NOT NULL REFERENCES players(id),
+  status TEXT NOT NULL CHECK (status IN ('sent', 'failed')),
+  error TEXT,
+  sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (proposal_id, player_id)
+);
 
 -- One vote per player per proposal; changing a vote overwrites the row.
 -- Cleared when a shelved proposal is reopened.

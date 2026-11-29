@@ -2,7 +2,7 @@
 
 This Worker holds its credentials server-side so the browser never sees
 any of them, and reads/writes the app's Cloudflare D1 database directly.
-Five secrets, the same list as the `Secrets:` block at the top of
+Six secrets, the same list as the `Secrets:` block at the top of
 `relay.js`:
 
 - **GITHUB_TOKEN** — fires a `repository_dispatch` event at the repo after
@@ -24,6 +24,14 @@ Five secrets, the same list as the `Secrets:` block at the top of
   Discord post at season close, which this Worker asks the separate
   archidekt-trading-app Worker (Tonk Tonk's bot) to send. Must match that
   project's own `SEASON_ANNOUNCE_API_KEY`.
+- **POD_VOTE_KEY** — lets this Worker post each non-anonymous Pod Proposal
+  as a native poll in the Discord vote channel, read its voters back, end it
+  once decided, and DM active members about every new vote — all through
+  the same archidekt-trading-app bot (`POST /api/internal/pod-vote/*`). Must
+  match that project's own `POD_VOTE_KEY`. Unset, proposals vote in the app
+  only, as before. Needs `migration_2026_11_proposal_polls.sql` run first.
+  `GET /debug/proposal-discord?id=N` shows exactly what would be posted for
+  proposal N without posting it.
 
 It also uses a **KV namespace** (`DECK_CACHE`, no secret involved — just
 storage), for:
