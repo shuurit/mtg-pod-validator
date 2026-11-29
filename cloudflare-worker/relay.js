@@ -123,6 +123,7 @@
  * Cron:        hourly (wrangler.toml [triggers]) -- refreshDeckSnapshots, the Decks
  *              tab's stored deck copies
  *              every 5 minutes -- runProposalPollSync, the Discord proposal polls
+ *                (and, at most every 30 minutes, the #pod_rules mirror)
  * Bindings:    KV namespace bound as DECK_CACHE
  *              D1 database bound as DB
  */
@@ -6388,6 +6389,71 @@ async function closeDecidedProposalPolls(env) {
   return closed;
 }
 
+// ---------- #pod_rules mirror ----------
+// Keeps pod_rules_messages a copy of the Discord #pod_rules channel, read
+// through archidekt-trading-app's /api/internal/pod-rules/list (same
+// POD_VOTE_KEY). First step toward keeping that channel in step with the
+// house rules proposals add, change or remove: this says what's there now
+// and which message holds what. Re-read at most every
+// POD_RULES_SYNC_MIN_AGE_MINUTES from the 5-minute cron, and only rows that
+// changed are written.
+const POD_RULES_SYNC_MIN_AGE_MINUTES = 30;
+
+async function syncPodRulesChannel(env, { force = false } = {}) {
+  if (!env.POD_VOTE_KEY) return false;
+  if (!force) {
+    const last = await env.DB.prepare(
+      "SELECT 1 AS fresh FROM pod_rules_channel WHERE synced_at > datetime('now', ?)"
+    ).bind(`-${POD_RULES_SYNC_MIN_AGE_MINUTES} minutes`).first();
+    if (last) return false;
+  }
+  const res = await fetch(`${ARCHIDEKT_TRADING_APP_BASE_URL}/api/internal/pod-rules/list`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Pod-Vote-Key": env.POD_VOTE_KEY },
+    body: "{}",
+    signal: AbortSignal.timeout(POD_VOTE_TIMEOUT_MS),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`pod-rules/list failed: HTTP ${res.status} ${data.error || ""}`.trim());
+
+  const rows = data.messages.map((m, position) => ({
+    message_id: m.id,
+    position,
+    author_id: m.authorId,
+    author_name: m.authorName,
+    author_is_bot: m.authorIsBot ? 1 : 0,
+    author_is_this_bot: m.authorIsThisBot ? 1 : 0,
+    content: m.content || "",
+    embeds_json: JSON.stringify(m.embeds || []),
+    attachments: m.attachments || 0,
+    pinned: m.pinned ? 1 : 0,
+    created_at: m.createdAt || null,
+    edited_at: m.editedAt || null,
+  }));
+  const cols = Object.keys(rows[0] || { message_id: 0 });
+  const { results: have } = await env.DB.prepare("SELECT * FROM pod_rules_messages").all();
+  const haveById = new Map(have.map(r => [r.message_id, r]));
+  const wantIds = new Set(rows.map(r => r.message_id));
+
+  const stmts = [];
+  for (const r of have) {
+    if (!wantIds.has(r.message_id)) stmts.push(env.DB.prepare("DELETE FROM pod_rules_messages WHERE message_id = ?").bind(r.message_id));
+  }
+  for (const r of rows) {
+    const old = haveById.get(r.message_id);
+    if (old && cols.every(c => old[c] === r[c])) continue;
+    stmts.push(env.DB.prepare(
+      `INSERT OR REPLACE INTO pod_rules_messages (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`
+    ).bind(...cols.map(c => r[c])));
+  }
+  stmts.push(env.DB.prepare(`
+    INSERT INTO pod_rules_channel (id, channel_id, bot_user_id, synced_at) VALUES (1, ?, ?, datetime('now'))
+    ON CONFLICT (id) DO UPDATE SET channel_id = excluded.channel_id, bot_user_id = excluded.bot_user_id, synced_at = excluded.synced_at
+  `).bind(data.channelId, data.botUserId));
+  await env.DB.batch(stmts);
+  return true;
+}
+
 // The 5-minute cron: catch up every poll's votes, settle, close what's
 // decided -- so a poll ends on time even if nobody opens the app.
 async function runProposalPollSync(env) {
@@ -6395,6 +6461,9 @@ async function runProposalPollSync(env) {
   await syncProposalPolls(env);
   await computeProposalsData(env, null);
   await closeDecidedProposalPolls(env);
+  // Its own failure (say, the rules channel unreadable) never holds up
+  // the vote sync above.
+  await syncPodRulesChannel(env).catch(err => console.error(`#pod_rules sync failed: ${err.message}`));
 }
 
 // GET /debug/proposal-discord?id=N -- what postProposalToDiscord would post

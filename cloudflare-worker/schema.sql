@@ -448,6 +448,34 @@ CREATE TABLE proposal_points (
 );
 CREATE INDEX idx_proposal_points_proposal ON proposal_points(proposal_id);
 
+-- A copy of the Discord #pod_rules channel, refreshed by
+-- syncPodRulesChannel (relay.js) through archidekt-trading-app's
+-- /api/internal/pod-rules/list -- what the house rules there say, and which
+-- message holds each. Only messages the bot wrote (author_is_this_bot) can
+-- ever be edited or deleted by it. pod_rules_channel is its one-row header:
+-- the channel, the bot's own Discord id, and when it was last read.
+CREATE TABLE pod_rules_channel (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  channel_id TEXT NOT NULL,
+  bot_user_id TEXT NOT NULL,
+  synced_at TEXT NOT NULL
+);
+
+CREATE TABLE pod_rules_messages (
+  message_id TEXT PRIMARY KEY,
+  position INTEGER NOT NULL,
+  author_id TEXT,
+  author_name TEXT,
+  author_is_bot INTEGER NOT NULL DEFAULT 0,
+  author_is_this_bot INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL,
+  embeds_json TEXT NOT NULL DEFAULT '[]',
+  attachments INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT,
+  edited_at TEXT
+);
+
 -- Who was DMed about a proposal's vote, and who couldn't be (usually DMs
 -- from server members turned off). Replaced each time it's announced.
 CREATE TABLE proposal_notifications (
