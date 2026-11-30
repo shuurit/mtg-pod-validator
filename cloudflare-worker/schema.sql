@@ -519,6 +519,19 @@ CREATE TABLE house_rules (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Deadline reminders a proposal's vote has sent (runProposalReminders in
+-- relay.js): one row per stage -- 3 days, 1 day, 3 hours, 1 hour and 10
+-- minutes before voting closes -- each DMed once to the active members who
+-- hadn't voted yet; sent/failed count them. Cleared when it's reopened.
+CREATE TABLE proposal_reminders (
+  proposal_id INTEGER NOT NULL REFERENCES proposals(id),
+  stage TEXT NOT NULL CHECK (stage IN ('3d', '1d', '3h', '1h', '10m')),
+  sent INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  sent_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (proposal_id, stage)
+);
+
 -- Who was DMed about a proposal's vote, and who couldn't be (usually DMs
 -- from server members turned off). Replaced each time it's announced.
 CREATE TABLE proposal_notifications (
