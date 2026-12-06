@@ -57,11 +57,11 @@ const FUNCTIONS = [
   "podVoteCall", "sqlTimeMs", "proposalMembers", "formatProposalPollMessage", "buildProposalDiscordPost",
   "postProposalToDiscord", "syncProposalPolls", "formatProposalResult", "closeDecidedProposalPolls",
   "runProposalPollSync", "applyProposalRuleChange", "settleProposalTeamBattle",
-  "dueReminderStage", "runProposalReminders",
+  "dueReminderStage", "runProposalReminders", "editHouseRuleWording",
 ];
 const CONSTANTS = [
   "APP_URL", "PROPOSAL_VOTING_DAYS", "PROPOSAL_TITLE_MAX", "PROPOSAL_POINT_MAX", "PROPOSAL_POINTS_PER_SIDE_MAX",
-  "FORMER_PLAYER", "POD_VOTE_TIMEOUT_MS", "DISCORD_MESSAGE_MAX", "HOUSE_RULE_NAME_MAX",
+  "FORMER_PLAYER", "POD_VOTE_TIMEOUT_MS", "DISCORD_MESSAGE_MAX", "HOUSE_RULE_NAME_MAX", "HOUSE_RULE_TEXT_MAX",
 ];
 
 // A fake Tonk Tonk: polls by message id, each with its Discord voters.
@@ -458,4 +458,31 @@ test("an anonymous vote's reminders point at the app", async () => {
   assert.equal(r.inDiscord, false);
   assert.equal(r.voteUrl, t.ctx.APP_URL);
   assert.deepEqual(r.discordIds, ["9001", "9002", "9003"]);
+});
+
+test("a rule's text can be a whole rule, not just a bullet; Out keeps the full current rule", async () => {
+  const t = setup();
+  const long = "Pod members can scoop during games at sorcery speed, during one of the players' main phases, " + "and only after announcing it to the table. ".repeat(4);
+  t.db.prepare("UPDATE house_rules SET text = ? WHERE id = 2").run(long.trim());
+  const id = await propose(t, 1, { ruleAction: "change", ruleTargetId: 2, ruleName: undefined, title: "Scoop wording", in: [long.trim() + " Even on turn one."] });
+  const out = t.db.prepare("SELECT text FROM proposal_points WHERE proposal_id = ? AND side = 'out'").get(id).text;
+  assert.equal(out, long.trim());
+  assert.ok(out.length > 200);
+  t.polls.get("700").yes = ["9001"];
+  expire(t, id);
+  await t.ctx.runProposalPollSync(t.env);
+  assert.equal(t.db.prepare("SELECT text FROM house_rules WHERE id = 2").get().text, long.trim() + " Even on turn one.");
+  // Pros and cons are still short bullets.
+  const tooLong = await t.ctx.createProposal(t.env, { playerId: 1 }, { kind: "idea", title: "I", pro: ["x".repeat(201)] });
+  assert.match(tooLong.error, /up to 200 characters/);
+});
+
+test("the admin can tidy a rule's name and wording without a vote", async () => {
+  const t = setup();
+  assert.equal((await t.ctx.editHouseRuleWording(t.env, { playerId: 2 }, { ruleId: 2, name: "Scoops", text: "x" })).status, 403);
+  assert.match((await t.ctx.editHouseRuleWording(t.env, { playerId: 1 }, { ruleId: 2, name: "banned CARDS", text: "x" })).error, /already a rule called/);
+  assert.match((await t.ctx.editHouseRuleWording(t.env, { playerId: 1 }, { ruleId: 2, name: "Scooping", text: "" })).error, /needs its text/);
+  assert.equal((await t.ctx.editHouseRuleWording(t.env, { playerId: 1 }, { ruleId: 99, name: "A", text: "b" })).status, 404);
+  assert.ok((await t.ctx.editHouseRuleWording(t.env, { playerId: 1 }, { ruleId: 2, name: "Scooping", text: "Pod members may scoop at sorcery speed." })).ok);
+  assert.deepEqual({ ...t.db.prepare("SELECT name, text FROM house_rules WHERE id = 2").get() }, { name: "Scooping", text: "Pod members may scoop at sorcery speed." });
 });
