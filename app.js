@@ -10343,6 +10343,11 @@ const proposalsUi = {
   // Rule proposals: "add" | "change" | "remove" -- what passing it does to
   // the house rules in #pod_rules.
   ruleAction: "add",
+  // The rule text the Change form last filled in, so picking another rule
+  // replaces it -- but never text the proposer has already edited.
+  prefilledRuleText: "",
+  // Admin: the house rule whose wording is being edited, or null.
+  editingRuleId: null,
   busy: false,
   // Set for one render after this viewer's own vote passed a proposal, so
   // its card gets the foil pass once -- see .proposal-card.is-passing.
@@ -10780,6 +10785,9 @@ function renderProposals() {
   }
 
   list.innerHTML = "";
+  if (proposalsUi.filter === "adopted" && (proposalsData.houseRules || []).length) {
+    list.appendChild(buildHouseRulesList());
+  }
   const shown = proposalsData.proposals.filter(p => proposalsUi.filter === "active"
     ? p.status === "open" || p.status === "trial"
     : p.status === proposalsUi.filter);
@@ -10800,6 +10808,86 @@ function renderProposals() {
   proposalsUi.justPassed.clear();
 }
 
+// The rules as they read in #pod_rules right now (house_rules on the
+// relay), shown on the House Rules view. The admin can tidy a rule's name
+// or wording there without a vote -- for grammar and style -- and the
+// channel's message is edited to match within a few minutes.
+function buildHouseRulesList() {
+  const wrap = document.createElement("section");
+  wrap.className = "house-rules";
+  wrap.setAttribute("aria-labelledby", "house-rules-title");
+  const h = document.createElement("h3");
+  h.id = "house-rules-title";
+  h.textContent = "In #pod_rules";
+  const ul = document.createElement("ul");
+  const admin = currentUser && currentUser.isAdmin;
+  for (const rule of proposalsData.houseRules) {
+    const li = document.createElement("li");
+    if (admin && proposalsUi.editingRuleId === rule.id) {
+      li.appendChild(buildHouseRuleEditForm(rule));
+    } else {
+      const name = document.createElement("strong");
+      name.textContent = `${rule.name}: `;
+      li.append(name, document.createTextNode(rule.text));
+      if (admin) {
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.className = "house-rule-edit";
+        edit.textContent = "Edit wording";
+        edit.setAttribute("aria-label", `Edit wording of ${rule.name}`);
+        edit.disabled = proposalsUi.busy;
+        edit.addEventListener("click", () => { proposalsUi.editingRuleId = rule.id; renderProposals(); });
+        li.appendChild(edit);
+      }
+    }
+    ul.appendChild(li);
+  }
+  wrap.append(h, ul);
+  return wrap;
+}
+
+function buildHouseRuleEditForm(rule) {
+  const form = document.createElement("form");
+  form.className = "house-rule-form";
+  const nameLabel = document.createElement("label");
+  nameLabel.className = "proposal-field";
+  nameLabel.textContent = "Name";
+  const name = document.createElement("input");
+  name.type = "text";
+  name.maxLength = 40;
+  name.value = rule.name;
+  nameLabel.appendChild(name);
+  const textLabel = document.createElement("label");
+  textLabel.className = "proposal-field";
+  textLabel.textContent = "Wording";
+  const text = document.createElement("textarea");
+  text.rows = 4;
+  text.maxLength = 1000;
+  text.value = rule.text;
+  textLabel.appendChild(text);
+  const note = document.createElement("p");
+  note.className = "hint";
+  note.textContent = "For grammar and style only: changing what a rule means takes a vote.";
+  const row = document.createElement("div");
+  row.className = "row";
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.className = "primary";
+  save.textContent = "Save";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => { proposalsUi.editingRuleId = null; renderProposals(); });
+  row.append(save, cancel);
+  form.append(nameLabel, textLabel, note, row);
+  form.addEventListener("submit", async e => {
+    e.preventDefault();
+    const ok = await proposalWrite("/house-rule", { ruleId: rule.id, name: name.value.trim(), text: text.value.trim() });
+    if (ok) { proposalsUi.editingRuleId = null; renderProposals(); }
+  });
+  return form;
+}
+
 // ---- the New proposal form ----
 
 // A rule proposal only writes the new rule (In): for a change or removal,
@@ -10809,8 +10897,31 @@ function proposalFormSides() {
   if (proposalsUi.formKind !== "rule") {
     return [["pro", "Pros", "PRO", "A reason for it"], ["con", "Cons", "CON", "A reason against it"]];
   }
-  if (proposalsUi.ruleAction === "remove") return [];
-  return [["in", proposalsUi.ruleAction === "change" ? "The rule, changed" : "The new rule", "IN", "What the rule says"]];
+  return [];
+}
+
+// A new or changed rule is written once, exactly as it will read in
+// #pod_rules -- a full sentence like the others, not a bullet note. For a
+// change it starts as the rule's current text (renderProposalRuleFields),
+// so editing it can't drop the parts that aren't changing.
+function buildProposalRuleTextField() {
+  const label = document.createElement("label");
+  label.className = "proposal-field";
+  label.htmlFor = "proposal-rule-text";
+  label.textContent = "The rule as it will appear in #pod_rules";
+  const area = document.createElement("textarea");
+  area.id = "proposal-rule-text";
+  area.dataset.side = "in";
+  area.rows = 4;
+  area.maxLength = 1000;
+  area.placeholder = "A full sentence, like the other rules: \"Pod members may…\"";
+  const hint = document.createElement("span");
+  hint.className = "proposal-optional";
+  hint.textContent = proposalsUi.ruleAction === "change"
+    ? "This is the whole rule. Edit only what's changing."
+    : "Written the way the other rules are.";
+  label.append(area, hint);
+  return label;
 }
 
 // The house rules a proposal can change or remove (never a locked one,
@@ -10847,8 +10958,18 @@ function renderProposalRuleFields() {
   }
   const current = document.getElementById("proposal-rule-current");
   const rule = action === "add" ? null : votableHouseRules().find(r => String(r.id) === select.value);
-  current.hidden = !rule;
-  current.textContent = rule ? `Now: ${rule.text}` : "";
+  // A change starts from the rule's current text (shown in the box below);
+  // a removal shows what goes.
+  current.hidden = !(rule && action === "remove");
+  current.textContent = rule ? `Removes: ${rule.text}` : "";
+  const area = document.getElementById("proposal-rule-text");
+  if (area && action === "change") {
+    const untouched = !area.value.trim() || area.value === proposalsUi.prefilledRuleText;
+    if (untouched) {
+      area.value = rule ? rule.text : "";
+      proposalsUi.prefilledRuleText = area.value;
+    }
+  }
 }
 
 function addProposalBulletInput(listEl, side, tag, placeholder, value) {
@@ -10897,6 +11018,10 @@ function renderProposalFormLists() {
     group.append(label, list, more);
     host.appendChild(group);
   }
+  if (proposalsUi.formKind === "rule" && proposalsUi.ruleAction !== "remove") {
+    host.appendChild(buildProposalRuleTextField());
+  }
+  proposalsUi.prefilledRuleText = "";
   const hint = document.getElementById("proposal-kind-hint");
   if (hint) {
     hint.textContent = proposalsUi.formKind === "rule"
@@ -10945,7 +11070,7 @@ function proposalFormPayload() {
     if (payload.ruleAction === "add") payload.ruleName = document.getElementById("proposal-rule-name").value.trim();
     else payload.ruleTargetId = parseInt(document.getElementById("proposal-rule-target").value, 10) || null;
   }
-  document.querySelectorAll("#proposal-bullet-lists input").forEach(input => {
+  document.querySelectorAll("#proposal-bullet-lists input, #proposal-bullet-lists textarea").forEach(input => {
     const text = input.value.trim();
     if (text) payload[input.dataset.side].push(text);
   });
@@ -10956,7 +11081,9 @@ function proposalFormPayload() {
   } else if (payload.kind === "rule" && payload.ruleAction !== "add" && !payload.ruleTargetId) {
     problem = "Pick the rule this changes or removes.";
   } else if (payload.kind === "rule" && payload.ruleAction !== "remove" && !payload.in.length) {
-    problem = "Write what the rule says.";
+    problem = "Write the rule as it will appear in #pod_rules.";
+  } else if (payload.kind === "rule" && payload.ruleAction === "change" && payload.in[0] === proposalsUi.prefilledRuleText) {
+    problem = "Edit the rule's text to say what changes.";
   } else if (payload.kind === "idea" && !payload.pro.length && !payload.con.length) {
     problem = "An idea needs at least one pro or con.";
   }

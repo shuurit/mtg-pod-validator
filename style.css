@@ -6085,6 +6085,39 @@ a.proposal-vote-discord:focus-visible { outline: 2px solid var(--accent); outlin
   accent-color: var(--accent);
 }
 .proposal-check-hint { color: var(--muted); font-size: 0.8rem; }
+/* The House Rules view's list of what #pod_rules says now
+   (buildHouseRulesList), with the admin's Edit wording form. */
+.house-rules {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
+}
+.house-rules h3 {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.95rem;
+}
+.house-rules ul { margin: 0; padding-left: 18px; display: grid; gap: 8px; }
+.house-rules li { line-height: 1.45; }
+.house-rule-edit {
+  margin-left: 8px;
+  padding: 2px 10px;
+  font-size: 0.78rem;
+  border-radius: 999px;
+}
+.house-rule-form { display: grid; gap: 10px; }
+.house-rule-form .hint { margin: 0; }
+/* Rule wording is prose, not a decklist: the base textarea's monospace
+   face is for pasted lists. */
+.proposal-field textarea,
+.house-rule-form textarea { width: 100%; resize: vertical; font-family: var(--font-body); line-height: 1.45; }
+@media (pointer: coarse) {
+  .house-rule-edit { min-height: 44px; }
+}
+
 /* Rule proposals: what passing it does to #pod_rules
    (renderProposalRuleFields). Hidden for ideas. */
 .proposal-rule-fields { display: grid; gap: 12px; }

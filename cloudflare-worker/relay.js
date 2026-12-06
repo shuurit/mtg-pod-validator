@@ -5785,6 +5785,9 @@ function proposalMajority(activeCount) {
 }
 
 const HOUSE_RULE_NAME_MAX = 40;
+// A house rule's full text -- a rule proposal's In is the rule exactly as it
+// will read in #pod_rules, so it can be longer than a bullet.
+const HOUSE_RULE_TEXT_MAX = 1000;
 
 // The statements that carry an adopted rule proposal into house_rules --
 // run in the same batch that marks it adopted. Its In bullets become the
@@ -6001,12 +6004,12 @@ function cleanProposalText(value, max) {
 
 // A list of bullet strings, each cleaned. Returns null if any entry is
 // invalid, so a bad bullet is an error rather than silently dropped.
-function cleanProposalPoints(list) {
+function cleanProposalPoints(list, max = PROPOSAL_POINT_MAX) {
   if (list == null) return [];
   if (!Array.isArray(list) || list.length > PROPOSAL_POINTS_PER_SIDE_MAX) return null;
   const out = [];
   for (const item of list) {
-    const text = cleanProposalText(item, PROPOSAL_POINT_MAX);
+    const text = cleanProposalText(item, max);
     if (!text) return null;
     out.push(text);
   }
@@ -6033,6 +6036,7 @@ async function handleProposalsWrite(request, env, ctx, session, pathname) {
     else if (pathname === "/proposals/reopen") result = await reopenProposal(env, session, body);
     else if (pathname === "/proposals/trial") result = await setProposalTrialGames(env, session, body);
     else if (pathname === "/proposals/team-battle") result = await settleProposalTeamBattle(env, session, body);
+    else if (pathname === "/proposals/house-rule") result = await editHouseRuleWording(env, session, body);
     else return new Response("Not found", { status: 404, headers: corsHeaders() });
   } catch (err) {
     return jsonResponse({ error: "Failed to save the proposal", detail: err.message }, 500);
@@ -6059,8 +6063,15 @@ async function createProposal(env, session, body) {
 
   const sides = {};
   for (const side of ["out", "in", "pro", "con"]) {
-    sides[side] = cleanProposalPoints(body[side]);
-    if (!sides[side]) return { error: `Each bullet needs text, up to ${PROPOSAL_POINT_MAX} characters, and at most ${PROPOSAL_POINTS_PER_SIDE_MAX} per list.` };
+    // A rule's In is the rule as it will read in #pod_rules (one entry,
+    // up to a whole rule's length); everything else is a short bullet.
+    const ruleText = body.kind === "rule" && side === "in";
+    sides[side] = cleanProposalPoints(body[side], ruleText ? HOUSE_RULE_TEXT_MAX : PROPOSAL_POINT_MAX);
+    if (!sides[side]) {
+      return { error: ruleText
+        ? `The rule's text can be up to ${HOUSE_RULE_TEXT_MAX} characters.`
+        : `Each bullet needs text, up to ${PROPOSAL_POINT_MAX} characters, and at most ${PROPOSAL_POINTS_PER_SIDE_MAX} per list.` };
+    }
   }
   // A rule proposal says which house rule it adds, changes or removes, so
   // passing it can update #pod_rules. Out is the rule as it stands: for a
@@ -6086,7 +6097,7 @@ async function createProposal(env, session, body) {
       if (target.locked) return { error: `${target.name} can't be voted on.` };
       if (action === "change" && !sides.in.length) return { error: "Write the changed rule as at least one In bullet." };
       if (action === "remove") sides.in = [];
-      sides.out = [target.text.length <= PROPOSAL_POINT_MAX ? target.text : target.text.slice(0, PROPOSAL_POINT_MAX - 1) + "…"];
+      sides.out = [target.text];
       rule = { action, targetId: target.id, name: null };
     }
   }
@@ -6199,6 +6210,27 @@ async function settleProposalTeamBattle(env, session, body) {
       ...await applyProposalRuleChange(env, p)]
     : [env.DB.prepare("UPDATE proposals SET status = 'shelved', shelved_reason = 'majority_no', decided_at = ?, tie_winner = 'no', discord_closed_at = NULL WHERE id = ? AND status = 'open'").bind(nowSql, p.id)];
   await env.DB.batch(stmts);
+  return { ok: true };
+}
+
+// Admin only: tidy a house rule's name or wording without a vote -- for
+// grammar and style, so a rule that passed reads like the others.
+// publishPodRules edits its #pod_rules message on the next cron tick.
+async function editHouseRuleWording(env, session, body) {
+  if (!(await isAdmin(env, session))) return { error: "Only the admin can edit a rule's wording.", status: 403 };
+  const rule = Number.isInteger(body.ruleId)
+    ? await env.DB.prepare("SELECT * FROM house_rules WHERE id = ? AND status = 'active'").bind(body.ruleId).first()
+    : null;
+  if (!rule) return { error: "That rule doesn't exist.", status: 404 };
+  const name = cleanProposalText(body.name, HOUSE_RULE_NAME_MAX);
+  if (!name) return { error: `A rule needs a short name, up to ${HOUSE_RULE_NAME_MAX} characters.` };
+  const text = cleanProposalText(body.text, HOUSE_RULE_TEXT_MAX);
+  if (!text) return { error: `A rule needs its text, up to ${HOUSE_RULE_TEXT_MAX} characters.` };
+  const taken = await env.DB.prepare("SELECT 1 FROM house_rules WHERE status = 'active' AND id != ? AND lower(name) = lower(?)")
+    .bind(rule.id, name).first();
+  if (taken) return { error: `There's already a rule called "${name}".` };
+  await env.DB.prepare("UPDATE house_rules SET name = ?, text = ?, updated_at = datetime('now') WHERE id = ?")
+    .bind(name, text, rule.id).run();
   return { ok: true };
 }
 
