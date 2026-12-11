@@ -8589,6 +8589,11 @@ button.db-saved-delete {
   .md-art-face img { transition: none; }
 }
 
+/* Decks' games scope (buildMyDecksScopeBar) and its one-line summary. */
+.md-scope { margin-top: 0; }
+.md-scope-summary { margin: -4px 0 0; }
+.md-scope-summary b { color: var(--ink); font-weight: 600; }
+
 .md-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
