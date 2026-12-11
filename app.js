@@ -14198,32 +14198,71 @@ function myDeckScopeRecordText(d, short = false) {
   return `${wins}W ${games - wins}L · ${pct}%${short ? "" : ` ${myDecksScopeText(scope)}`}`;
 }
 
-// This season / All seasons / each past season, above the tiles. The same
-// pressed-state pills as the Vault's scope bar.
+// One small "Games: This season" button above the tiles; tapping it opens
+// the choices (This season, All seasons, each past season) right under it.
+// Picking one, tapping it again, tapping elsewhere or Escape closes it.
 function buildMyDecksScopeBar() {
   const scope = myDecksActiveScope();
-  const bar = makeEl("div", "sort-bar md-scope");
-  bar.setAttribute("role", "group");
-  bar.setAttribute("aria-label", "Count games from");
-  bar.append(makeEl("span", "sort-bar-label", "Games:"));
   const options = [["season", "This season"]];
   if (gameLogLoaded) {
     options.push(["all", "All seasons"]);
     for (const s of myDecksPastSeasons()) options.push([`s${s.id}`, s.label]);
   }
+  const current = (options.find(([key]) => key === scope) || options[0])[1];
+  const wrap = makeEl("div", "md-scope");
+  const toggle = makeEl("button", "md-scope-toggle");
+  toggle.type = "button";
+  toggle.id = "md-scope-toggle";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-controls", "md-scope-menu");
+  toggle.append(makeEl("span", "md-scope-label", "Games:"), " ", makeEl("b", null, current));
+  const chev = mdChevron();
+  chev.classList.add("md-scope-chev");
+  toggle.append(chev);
+  const menu = makeEl("div", "md-scope-menu");
+  menu.id = "md-scope-menu";
+  menu.setAttribute("role", "group");
+  menu.setAttribute("aria-label", "Count games from");
+  menu.hidden = true;
+  const setOpen = open => {
+    menu.hidden = !open;
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+  };
+  toggle.addEventListener("click", () => setOpen(menu.hidden));
   for (const [key, text] of options) {
     const btn = makeEl("button", "sort-btn" + (scope === key ? " active" : ""), text);
     btn.type = "button";
     btn.setAttribute("aria-pressed", scope === key ? "true" : "false");
     btn.addEventListener("click", () => {
-      if (scope === key) return;
+      setOpen(false);
+      if (scope === key) { toggle.focus(); return; }
       myDecksScope = key;
       try { localStorage.setItem(MY_DECKS_SCOPE_KEY, key); } catch { /* storage blocked -- just not remembered */ }
       renderMyDecks();
+      // The render replaced the button; keep focus where the player was.
+      const again = document.getElementById("md-scope-toggle");
+      if (again) again.focus();
     });
-    bar.append(btn);
+    menu.append(btn);
   }
-  return bar;
+  wrap.addEventListener("keydown", e => {
+    if (e.key === "Escape" && !menu.hidden) { setOpen(false); toggle.focus(); }
+  });
+  // A tap anywhere else closes it. One listener for the page, looking up
+  // whichever picker is on screen now.
+  if (!buildMyDecksScopeBar.wired) {
+    buildMyDecksScopeBar.wired = true;
+    document.addEventListener("click", e => {
+      const open = document.querySelector(".md-scope-menu:not([hidden])");
+      if (open && !open.parentElement.contains(e.target)) {
+        open.hidden = true;
+        const t = document.getElementById("md-scope-toggle");
+        if (t) t.setAttribute("aria-expanded", "false");
+      }
+    });
+  }
+  wrap.append(toggle, menu);
+  return wrap;
 }
 
 // One line under the picker: how much these decks have been played in the
