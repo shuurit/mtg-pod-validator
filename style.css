@@ -8590,8 +8590,35 @@ button.db-saved-delete {
 }
 
 /* Decks' games scope (buildMyDecksScopeBar) and its one-line summary. */
-.md-scope { margin-top: 0; }
-.md-scope-summary { margin: -4px 0 0; }
+/* The picker is one quiet button until tapped; its choices open beneath. */
+.md-scope { display: grid; justify-items: start; gap: 8px; }
+.md-scope-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 2px;
+  border: none;
+  background: transparent;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.md-scope-toggle b { color: var(--ink); font-weight: 600; }
+.md-scope-chev { width: 16px; height: 16px; transform: rotate(90deg); transition: transform 0.2s ease; }
+.md-scope-toggle[aria-expanded="true"] .md-scope-chev { transform: rotate(-90deg); }
+@media (hover: hover) and (pointer: fine) {
+  .md-scope-toggle:hover, .md-scope-toggle:hover b { color: var(--accent); }
+}
+.md-scope-menu {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -6px 0 8px;
+}
+.md-scope-menu[hidden] { display: none; }
+@media (pointer: coarse) { .md-scope-menu { row-gap: 20px; padding: 6px 0; } }
+@media (prefers-reduced-motion: reduce) { .md-scope-chev { transition: none; } }
+.md-scope-summary { margin: -8px 0 0; }
 .md-scope-summary b { color: var(--ink); font-weight: 600; }
 
 .md-tiles {
