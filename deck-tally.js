@@ -100,6 +100,25 @@ function veteranTier(games) {
   return { tier, name: VETERAN_TIERS[tier].name, next: up ? { name: up.name, in: up.at - n } : null };
 }
 
+// The seasons a set of game log rows covers, newest first: [{ id, label }].
+// Seasons are created in order, so a higher id is a later season. A row
+// from a relay that predates seasonId is skipped -- it can't be placed.
+function seasonsInRows(rows) {
+  const byId = new Map();
+  for (const row of rows || []) {
+    if (row.seasonId == null || byId.has(row.seasonId)) continue;
+    byId.set(row.seasonId, row.seasonLabel || `Season ${row.seasonId}`);
+  }
+  return [...byId].map(([id, label]) => ({ id, label })).sort((a, b) => b.id - a.id);
+}
+
+// Games and wins from a deck's rows in one scope: every season (seasonId
+// null) or just one.
+function tallyInSeason(rows, seasonId = null) {
+  const kept = seasonId == null ? rows || [] : (rows || []).filter(r => r.seasonId === seasonId);
+  return { games: kept.length, wins: kept.filter(r => r.result === 1).length };
+}
+
 if (typeof module !== "undefined") {
-  module.exports = { indexRowsByDeck, rowsForDeck, computeDeckTally, formatWinRate, compareDecksByGames, VETERAN_TIERS, veteranTier };
+  module.exports = { indexRowsByDeck, rowsForDeck, computeDeckTally, formatWinRate, compareDecksByGames, VETERAN_TIERS, veteranTier, seasonsInRows, tallyInSeason };
 }

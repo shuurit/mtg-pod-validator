@@ -121,3 +121,32 @@ test("veteranTier: a missing or nonsense count is a fresh deck", () => {
   const { veteranTier } = require("../deck-tally.js");
   for (const bad of [undefined, null, NaN, -3, "x"]) assert.strictEqual(veteranTier(bad).tier, 0);
 });
+
+test("seasonsInRows: each season once, newest first, unplaceable rows skipped", () => {
+  const { seasonsInRows } = require("../deck-tally.js");
+  const rows = [
+    row(1, "2026-01-01", 1, { seasonId: 1, seasonLabel: "Season 1" }),
+    row(1, "2026-09-01", 0, { seasonId: 3, seasonLabel: "Season 3" }),
+    row(2, "2026-02-01", 0, { seasonId: 1, seasonLabel: "Season 1" }),
+    row(1, "2026-05-01", 1, { seasonId: 2 }),
+    row(9, "2025-01-01", 1),
+  ];
+  assert.deepEqual(seasonsInRows(rows), [
+    { id: 3, label: "Season 3" },
+    { id: 2, label: "Season 2" },
+    { id: 1, label: "Season 1" },
+  ]);
+  assert.deepEqual(seasonsInRows(undefined), []);
+});
+
+test("tallyInSeason: every season, or one", () => {
+  const { tallyInSeason } = require("../deck-tally.js");
+  const rows = [
+    row(1, "2026-01-01", 1, { seasonId: 1 }),
+    row(2, "2026-01-08", 0, { seasonId: 1 }),
+    row(1, "2026-05-01", 1, { seasonId: 2 }),
+  ];
+  assert.deepEqual(tallyInSeason(rows), { games: 3, wins: 2 });
+  assert.deepEqual(tallyInSeason(rows, 1), { games: 2, wins: 1 });
+  assert.deepEqual(tallyInSeason(rows, 4), { games: 0, wins: 0 });
+});

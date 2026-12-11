@@ -1031,7 +1031,9 @@ function gameRowFromD1(g) {
     // null from a relay that predates deckId -- rowsForDeck then falls
     // back to matching on player + commander name.
     deckId: g.deckId ?? null,
-    // Shown on each game in a deck's all-seasons tally.
+    // Shown on each game in a deck's all-seasons tally; seasonId lets the
+    // Decks tab count one season at a time.
+    seasonId: g.seasonId ?? null,
     seasonLabel: g.seasonLabel,
     commander: g.commander,
     playgroupGameId: g.playgroupGameId,
@@ -1057,6 +1059,7 @@ function gameRowFromD1(g) {
 // The max-over-rows fallback is only for an older relay that doesn't send it.
 function gameLogRowsFromD1(data) {
   const currentSeasonId = data.currentSeasonId ?? (data.games.length ? Math.max(...data.games.map(g => g.seasonId)) : null);
+  gameLogCurrentSeasonId = currentSeasonId;
   if (currentSeasonId == null) return [];
   return data.games.filter(g => g.seasonId === currentSeasonId).map(gameRowFromD1);
 }
@@ -1064,6 +1067,9 @@ function gameLogRowsFromD1(data) {
 // Every season's rows, for lookups that should carry over between seasons
 // (a deck's last bracket) rather than start clean.
 let gameLogAllRows = [];
+// The current season's id, as gameLogRowsFromD1 last worked it out: the
+// Decks tab's season picker leaves it out of its past seasons.
+let gameLogCurrentSeasonId = null;
 
 async function syncFromD1() {
   const statusEl = document.getElementById("sync-status");
@@ -14138,6 +14144,108 @@ function myDeckRecordText(d, short = false) {
   return `${d.wins}W ${d.gamesPlayed - d.wins}L · ${pct}%${short ? "" : " this season"}`;
 }
 
+// ---- Which games the Decks list counts ----
+// "season" (this season, the default: /my-decks' own counts), "all" (every
+// season) or a past season's id as "s<id>". Remembered on this phone.
+const MY_DECKS_SCOPE_KEY = "myDecksGamesScope";
+function loadMyDecksScope() {
+  try {
+    const saved = localStorage.getItem(MY_DECKS_SCOPE_KEY);
+    return saved === "all" || /^s\d+$/.test(saved || "") ? saved : "season";
+  } catch { return "season"; }
+}
+let myDecksScope = loadMyDecksScope();
+
+// Past seasons the game log has games for, newest first -- the current one
+// is "This season".
+function myDecksPastSeasons() {
+  if (!gameLogLoaded) return [];
+  return seasonsInRows(gameLogAllRows).filter(s => s.id !== gameLogCurrentSeasonId);
+}
+
+// The scope actually shown: a remembered past season the log no longer
+// has (or hasn't loaded yet) falls back to this season.
+function myDecksActiveScope() {
+  if (myDecksScope === "all") return gameLogLoaded ? "all" : "season";
+  if (myDecksScope.startsWith("s")) {
+    const id = Number(myDecksScope.slice(1));
+    return myDecksPastSeasons().some(s => s.id === id) ? myDecksScope : "season";
+  }
+  return "season";
+}
+
+function myDecksScopeText(scope = myDecksActiveScope()) {
+  if (scope === "all") return "across all seasons";
+  if (scope === "season") return "this season";
+  const season = myDecksPastSeasons().find(s => `s${s.id}` === scope);
+  return season ? `in ${season.label}` : "this season";
+}
+
+// { games, wins } for a deck in the scope shown. This season's comes from
+// /my-decks, as it always has; the others from the game log by deck id.
+function myDeckScopeTally(d, scope = myDecksActiveScope()) {
+  if (scope === "season") return { games: d.gamesPlayed || 0, wins: d.wins || 0 };
+  const rows = allGameRowIndex().byId.get(d.podDeckId) || [];
+  return tallyInSeason(rows, scope === "all" ? null : Number(scope.slice(1)));
+}
+
+function myDeckScopeRecordText(d, short = false) {
+  const scope = myDecksActiveScope();
+  if (scope === "season") return myDeckRecordText(d, short);
+  const { games, wins } = myDeckScopeTally(d, scope);
+  if (!games) return short ? "No games" : `No games ${myDecksScopeText(scope)}`;
+  const pct = Math.round((wins / games) * 100);
+  return `${wins}W ${games - wins}L · ${pct}%${short ? "" : ` ${myDecksScopeText(scope)}`}`;
+}
+
+// This season / All seasons / each past season, above the tiles. The same
+// pressed-state pills as the Vault's scope bar.
+function buildMyDecksScopeBar() {
+  const scope = myDecksActiveScope();
+  const bar = makeEl("div", "sort-bar md-scope");
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", "Count games from");
+  bar.append(makeEl("span", "sort-bar-label", "Games:"));
+  const options = [["season", "This season"]];
+  if (gameLogLoaded) {
+    options.push(["all", "All seasons"]);
+    for (const s of myDecksPastSeasons()) options.push([`s${s.id}`, s.label]);
+  }
+  for (const [key, text] of options) {
+    const btn = makeEl("button", "sort-btn" + (scope === key ? " active" : ""), text);
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", scope === key ? "true" : "false");
+    btn.addEventListener("click", () => {
+      if (scope === key) return;
+      myDecksScope = key;
+      try { localStorage.setItem(MY_DECKS_SCOPE_KEY, key); } catch { /* storage blocked -- just not remembered */ }
+      renderMyDecks();
+    });
+    bar.append(btn);
+  }
+  return bar;
+}
+
+// One line under the picker: how much these decks have been played in the
+// scope shown, and which one the most.
+function myDecksScopeSummary(decks) {
+  const scope = myDecksActiveScope();
+  const counts = decks.map(d => ({ d, games: myDeckScopeTally(d, scope).games }));
+  const total = counts.reduce((n, c) => n + c.games, 0);
+  const played = counts.filter(c => c.games > 0);
+  const where = myDecksScopeText(scope);
+  if (!total) return makeEl("p", "hint md-scope-summary", `No games with your decks ${where}.`);
+  const top = played.sort((a, b) => b.games - a.games || a.d.name.localeCompare(b.d.name))[0];
+  const p = makeEl("p", "hint md-scope-summary");
+  p.append(
+    makeEl("b", null, `${total} game${total === 1 ? "" : "s"}`),
+    ` ${where} with ${played.length} of your ${decks.length} deck${decks.length === 1 ? "" : "s"}. Most played: `,
+    makeEl("b", null, top.d.name),
+    ` (${top.games}).`,
+  );
+  return p;
+}
+
 function myDeckArchidektName(d) {
   const decks = (myDecksUi.data && myDecksUi.data.archidekt.decks) || [];
   const found = decks.find(a => a.id === d.archidektDeckId);
@@ -14197,7 +14305,10 @@ function myDeckLifetimeGames(d) {
 // has drawn, the list redraws once -- and only if a count really changed,
 // so a routine refresh never rebuilds the tiles.
 function myDeckVeteranSignature() {
-  return myDecksUi.data ? myDecksUi.data.decks.map(d => `${d.podDeckId}:${myDeckLifetimeGames(d)}`).join(",") : "";
+  if (!myDecksUi.data) return "";
+  const scope = myDecksActiveScope();
+  const seasons = myDecksPastSeasons().map(s => s.id).join(".");
+  return `${scope}|${seasons}|` + myDecksUi.data.decks.map(d => `${d.podDeckId}:${myDeckLifetimeGames(d)}:${myDeckScopeTally(d, scope).games}`).join(",");
 }
 function refreshMyDeckVeterans() {
   if (!myDecksUi.data || myDecksUi.view !== "list") return;
@@ -14253,16 +14364,19 @@ function myDeckTile(d) {
   applyIdentityVars(btn, d.colorIdentity);
   const struggling = isStrugglingDeck(d);
   const linked = myDeckArchidektName(d);
-  btn.setAttribute("aria-label", `${d.name}. ${myDeckRecordText(d)}${d.bracket ? `, Bracket ${d.bracket}` : ""}. ${games} game${games === 1 ? "" : "s"} all-time, ${vet.name}${struggling ? ", struggling" : ""}${linked ? "" : ", not linked to Archidekt yet"}. Upgrade`);
+  btn.setAttribute("aria-label", `${d.name}. ${myDeckScopeRecordText(d)}${d.bracket ? `, Bracket ${d.bracket}` : ""}. ${games} game${games === 1 ? "" : "s"} all-time, ${vet.name}${struggling ? ", struggling" : ""}${linked ? "" : ", not linked to Archidekt yet"}. Upgrade`);
   const art = myDeckArt(d, "md-tile-art");
-  art.append(myDeckCountChip(games));
+  // The counter follows the scope picked above the tiles (this season, all
+  // seasons or one past season); the veteran tier (the tile's foil) is
+  // always earned on every season's games.
+  art.append(myDeckCountChip(myDeckScopeTally(d).games));
   btn.append(art);
   const text = makeEl("span", "md-tile-text");
   text.append(makeEl("span", "md-tile-name", d.name));
   const meta = makeEl("span", "md-tile-meta");
   const coin = buildIdentityCoin(d.colorIdentity);
   if (coin) meta.append(coin);
-  meta.append(makeEl("span", null, `${myDeckRecordText(d, true)}${d.bracket ? ` · B${d.bracket}` : ""}`));
+  meta.append(makeEl("span", null, `${myDeckScopeRecordText(d, true)}${d.bracket ? ` · B${d.bracket}` : ""}`));
   text.append(meta);
   const flags = makeEl("span", "md-tile-flags");
   if (vet.tier >= 2) flags.append(veteranTagEl(vet));
@@ -14308,16 +14422,20 @@ function renderMyDecks() {
     out.push(note);
   }
 
+  const scope = myDecksActiveScope();
+  if (data.decks.length) out.push(buildMyDecksScopeBar(), myDecksScopeSummary(data.decks));
+
   // The deck that needs help most gets the big picture, its record over
-  // its commander's art, and the one action.
-  const featured = featuredDeck(data.decks);
+  // its commander's art, and the one action. It's this season's record, so
+  // only this season's view shows it.
+  const featured = scope === "season" ? featuredDeck(data.decks) : null;
   if (featured) {
     const tile = makeEl("article", "md-feature");
     tile.setAttribute("aria-labelledby", "md-feature-name");
     applyIdentityVars(tile, featured.colorIdentity);
     // The counter sits on the tile, not the art: the art is wider than the
     // tile at phone width and clipped, which would clip the counter too.
-    tile.append(myDeckArt(featured, "md-feature-art"), myDeckCountChip(myDeckLifetimeGames(featured)));
+    tile.append(myDeckArt(featured, "md-feature-art"), myDeckCountChip(myDeckScopeTally(featured).games));
     const over = makeEl("div", "md-feature-body");
     over.append(makeEl("span", "md-flag", "Struggling"));
     const name = makeEl("h3", "md-feature-name", featured.name);
@@ -14333,7 +14451,10 @@ function renderMyDecks() {
     tile.append(over);
     out.push(tile);
   }
-  const rest = data.decks.filter(d => d !== featured).sort((a, b) => isStrugglingDeck(b) - isStrugglingDeck(a) || b.gamesPlayed - a.gamesPlayed);
+  const rest = scope === "season"
+    ? data.decks.filter(d => d !== featured).sort((a, b) => isStrugglingDeck(b) - isStrugglingDeck(a) || b.gamesPlayed - a.gamesPlayed)
+    // Any other scope: most played in it first.
+    : [...data.decks].sort((a, b) => myDeckScopeTally(b, scope).games - myDeckScopeTally(a, scope).games || a.name.localeCompare(b.name));
   const grid = makeEl("div", "md-tiles");
   grid.setAttribute("role", "list");
   for (const el of [...rest.map(myDeckTile), myDecksBuildTile()]) {
