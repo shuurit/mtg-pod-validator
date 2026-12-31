@@ -1,0 +1,88 @@
+name: Season Video
+
+# Renders a closed season's Closing Ceremony video and publishes it to the
+# app. The relay starts this when a season's trophies lock in (see
+# requestSeasonVideo in cloudflare-worker/relay.js). Run it by hand to remake
+# a video, or with "publish" off to get it as a download only.
+on:
+  repository_dispatch:
+    types: [season-video]
+  workflow_dispatch:
+    inputs:
+      season:
+        description: Season id
+        required: true
+      publish:
+        description: Publish to the app (off = download only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: season-video
+
+jobs:
+  season-video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SEASON: ${{ github.event.client_payload.season || inputs.season }}
+      DO_NOT_TRACK: "1"
+      HYPERFRAMES_NO_TELEMETRY: "1"
+    defaults:
+      run:
+        working-directory: season-video
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          [[ "$SEASON" =~ ^[0-9]+$ ]] || { echo "Bad season id"; exit 1; }
+          npm ci
+          pip install numpy scipy
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          npx hyperframes browser ensure
+
+      - name: Get the season's data and art
+        env:
+          RELAY_INTERNAL_KEY: ${{ secrets.RELAY_INTERNAL_KEY }}
+        run: node build-season.mjs "$SEASON"
+
+      - name: Render, score and compress
+        run: bash make-video.sh "$SEASON"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: season-${{ env.SEASON }}-video
+          path: |
+            season-video/out/season-${{ env.SEASON }}.mp4
+            season-video/out/season-${{ env.SEASON }}.jpg
+
+      - name: Publish to the app
+        if: github.event_name == 'repository_dispatch' || inputs.publish
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # Only the video itself: build-season.mjs may have resized index.html.
+          git checkout -- .
+          # Someone else's push can land during the render, so retry on top of it.
+          for attempt in 1 2 3 4 5; do
+            git fetch origin "$GITHUB_REF_NAME" && git reset --hard FETCH_HEAD
+            node publish-video.mjs "$SEASON"
+            git add ../videos
+            git diff --staged --quiet && echo "Already published" && exit 0
+            git commit -m "Publish the season $SEASON closing-ceremony video (automated)"
+            git push origin "HEAD:$GITHUB_REF_NAME" && exit 0
+            sleep 5
+          done
+          exit 1

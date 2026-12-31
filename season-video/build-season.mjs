@@ -14,6 +14,20 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const workerDir = path.join(here, "..", "cloudflare-worker");
 
+// The SQL and the trophy names both live in relay.js; read them from there.
+const relay = readFileSync(path.join(workerDir, "relay.js"), "utf8");
+
+// With RELAY_INTERNAL_KEY set (the season-video GitHub workflow) the data
+// comes from the relay's GET /season-video-data; otherwise it's queried with
+// wrangler, which needs `npx wrangler login`.
+async function loadFromRelay(sid) {
+  const res = await fetch(`https://mtg-pod-validator-relay.mattdomi18.workers.dev/season-video-data?season=${sid}`, {
+    headers: { "X-Internal-Key": process.env.RELAY_INTERNAL_KEY },
+  });
+  if (!res.ok) throw new Error(`relay answered ${res.status}: ${await res.text()}`);
+  return res.json();
+}
+
 // On Windows `npx` needs a shell, so the SQL is collapsed onto one line and
 // double-quoted as a single argument (the queries only use single quotes).
 function q(sql) {
@@ -23,27 +37,29 @@ function q(sql) {
   });
   return JSON.parse(out)[0].results;
 }
+function loadWithWrangler(arg) {
+  const sid = arg || q("SELECT id FROM seasons WHERE closed_at IS NOT NULL ORDER BY id DESC LIMIT 1")[0]?.id;
+  const literal = relay.match(/^const SEASON_VIDEO_SQL = (\{[\s\S]*?^\});/m)[1];
+  const sql = new Function(`return ${literal}`)();
+  const run = (key) => q(sql[key].replace("?", Number(sid)));
+  return { season: run("season")[0], awards: run("awards"), decks: run("decks"), games: run("games"), players: run("players") };
+}
 
-const arg = process.argv[2];
-const season = arg
-  ? q(`SELECT id, label, closed_at FROM seasons WHERE id = ${Number(arg)}`)[0]
-  : q("SELECT id, label, closed_at FROM seasons WHERE closed_at IS NOT NULL ORDER BY id DESC LIMIT 1")[0];
+const arg = Number(process.argv[2]) || null;
+if (process.env.RELAY_INTERNAL_KEY && !arg) throw new Error("Give a season id");
+const { season, awards: rawAwards, decks, games, players } = process.env.RELAY_INTERNAL_KEY ? await loadFromRelay(arg) : loadWithWrangler(arg);
 if (!season) throw new Error("No such season");
 const sid = season.id;
 
 // Trophy names/descriptions live in relay.js's ACHIEVEMENTS array, not in D1.
-const relay = readFileSync(path.join(workerDir, "relay.js"), "utf8");
 const block = relay.slice(relay.indexOf("const ACHIEVEMENTS = ["));
 const defs = {};
 for (const m of block.matchAll(/id: "([^"]+)",\s*category: "([^"]+)",\s*title: "([^"]+)",[\s\S]*?description: "([^"]+)"/g)) {
   defs[m[1]] = { category: m[2], title: m[3], description: m[4] };
 }
 
-const awardRows = q(`
-  SELECT a.achievement_id id, p.name winner, a.display, rp.name runnerUp, a.runner_up_display runnerUpDisplay
-  FROM season_awards a JOIN players p ON p.id = a.player_id
-  LEFT JOIN players rp ON rp.id = a.runner_up_player_id
-  WHERE a.season_id = ${sid} ORDER BY a.rowid`).map((a) => ({ ...a, ...defs[a.id] }));
+// Trophies retired since that season have no name any more; leave them out.
+const awardRows = rawAwards.filter((a) => defs[a.id]).map((a) => ({ ...a, ...defs[a.id] }));
 
 // A tied trophy is shared: season_awards has a row per winner, the video one
 // trophy naming all of them (`winner`), each counted in the Hoard (`winners`).
@@ -60,25 +76,6 @@ for (const t of awards) {
   t.display = t.displays.join(" / ");
   delete t.displays;
 }
-
-const decks = q(`
-  SELECT d.name deck, p.name player, d.color_identity ci, d.commander_art_url art,
-         count(*) played, sum(r.result) wins
-  FROM game_results r JOIN games g ON g.id = r.game_id
-  JOIN decks d ON d.id = r.deck_id JOIN players p ON p.id = r.player_id
-  WHERE g.season_id = ${sid} GROUP BY d.id ORDER BY played DESC, wins DESC, d.name`);
-
-const games = q(`
-  SELECT g.game_num num, g.played_at date, g.pod_size pod, p.name winner, d.name deck,
-         d.commander_art_url art, d.color_identity ci, r.knockouts kos
-  FROM games g JOIN game_results r ON r.game_id = g.id AND r.result = 1
-  JOIN players p ON p.id = r.player_id JOIN decks d ON d.id = r.deck_id
-  WHERE g.season_id = ${sid} ORDER BY g.game_num`);
-
-const players = q(`
-  SELECT p.name, count(*) games, sum(r.result) wins, sum(r.knockouts) kos, sum(r.pop_off) popoffs
-  FROM game_results r JOIN games g ON g.id = r.game_id JOIN players p ON p.id = r.player_id
-  WHERE g.season_id = ${sid} GROUP BY p.id ORDER BY wins DESC, kos DESC`);
 
 // Decks whose commander never synced from playgroup.gg have no art or colors
 // in D1, which left a blank tile. Look those up on Scryfall by deck name;
@@ -141,4 +138,14 @@ const data = {
   awards, decks, games, players, signature,
 };
 writeFileSync(path.join(here, "season-data.js"), "window.SEASON = " + JSON.stringify(data, null, 1) + ";\n");
+
+// The video's length follows the number of trophies (same sums as index.html
+// and music.py), and the renderer reads it from the static attribute.
+const PODIUM = ["season-champion", "second-place", "third-place"];
+const perPhase = Object.values(Object.groupBy(awards.filter((a) => !PODIUM.includes(a.id)), (a) => a.category));
+const seconds = 37.5 + perPhase.reduce((t, list) => t + 3.6 + list.length, 0) + 7 + 16 + 6.5;
+const htmlPath = path.join(here, "index.html");
+const html = readFileSync(htmlPath, "utf8");
+const sized = html.replace(/(<div id="root"[^>]* data-duration=")[^"]*"/, `$1${Number(seconds.toFixed(3))}"`);
+if (sized !== html) writeFileSync(htmlPath, sized);
 console.log(`${season.label}: ${awards.length} trophies, ${decks.length} decks, ${games.length} games, ${Object.keys(localArt).length} art files`);

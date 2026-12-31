@@ -100,7 +100,8 @@
  *   own-player-only write is POST /trophy-case/pins, which only ever sets
  *   the caller's own pinned trophies. One narrow exception: GET
  *   /players, /games, and /deck-win-rates also accept an X-Internal-Key
- *   header matching INTERNAL_API_KEY in place of a session -- that's
+ *   header matching INTERNAL_API_KEY in place of a session (and
+ *   /season-video-data accepts only that) -- that's
  *   scripts/discord_report.py calling in from GitHub Actions
  *   (post-discord-live.yml), which has no Discord account of its own.
  *
@@ -720,7 +721,7 @@ async function handleSeasonClose(request, env, ctx, session) {
   let precomputed = null;
   try {
     await backfillMissingEventStats(env, seasonId);
-    precomputed = await computeAndMintSeason(env, seasonId);
+    precomputed = await computeAndMintSeason(env, seasonId, ctx);
   } catch (err) {
     console.error(`Minting season ${seasonId} at close failed; the first read will mint it instead:`, err);
   }
@@ -4975,6 +4976,60 @@ async function handleDebugSeasonWinners(request, env) {
   return jsonResponse({ seasonId, data, message }, 200, { "Cache-Control": "no-store" });
 }
 
+// ---------- Season video ----------
+
+// Everything the closing-ceremony video shows, one season each (`?` is the
+// season id). season-video/build-season.mjs also reads this object straight
+// out of this file for local builds, so keep it a plain literal.
+const SEASON_VIDEO_SQL = {
+  season: `SELECT id, label, closed_at FROM seasons WHERE id = ?`,
+  awards: `
+    SELECT a.achievement_id id, p.name winner, a.display, rp.name runnerUp, a.runner_up_display runnerUpDisplay
+    FROM season_awards a JOIN players p ON p.id = a.player_id
+    LEFT JOIN players rp ON rp.id = a.runner_up_player_id
+    WHERE a.season_id = ? ORDER BY a.rowid`,
+  decks: `
+    SELECT d.name deck, p.name player, d.color_identity ci, d.commander_art_url art,
+           count(*) played, sum(r.result) wins
+    FROM game_results r JOIN games g ON g.id = r.game_id
+    JOIN decks d ON d.id = r.deck_id JOIN players p ON p.id = r.player_id
+    WHERE g.season_id = ? GROUP BY d.id ORDER BY played DESC, wins DESC, d.name`,
+  games: `
+    SELECT g.game_num num, g.played_at date, g.pod_size pod, p.name winner, d.name deck,
+           d.commander_art_url art, d.color_identity ci, r.knockouts kos
+    FROM games g JOIN game_results r ON r.game_id = g.id AND r.result = 1
+    JOIN players p ON p.id = r.player_id JOIN decks d ON d.id = r.deck_id
+    WHERE g.season_id = ? ORDER BY g.game_num`,
+  players: `
+    SELECT p.name, count(*) games, sum(r.result) wins, sum(r.knockouts) kos, sum(r.pop_off) popoffs
+    FROM game_results r JOIN games g ON g.id = r.game_id JOIN players p ON p.id = r.player_id
+    WHERE g.season_id = ? GROUP BY p.id ORDER BY wins DESC, kos DESC`,
+};
+
+// GET /season-video-data?season=<id> -- X-Internal-Key only (see the router):
+// the season-video GitHub workflow reads it to build the video. Refuses a
+// season whose trophies aren't locked in, so it can't leak a live season's
+// standings and a video can't be built from results that may still change.
+async function handleSeasonVideoData(env, url) {
+  const seasonId = Number(url.searchParams.get("season"));
+  if (!Number.isInteger(seasonId) || seasonId <= 0) return jsonResponse({ error: "?season must be a season id" }, 400);
+  const run = async key => (await env.DB.prepare(SEASON_VIDEO_SQL[key]).bind(seasonId).all()).results;
+  const [[season], awards] = await Promise.all([run("season"), run("awards")]);
+  if (!season) return jsonResponse({ error: `Unknown season ${seasonId}` }, 404);
+  if (!awards.length) return jsonResponse({ error: `${season.label}'s trophies aren't locked in yet.` }, 409);
+  const [decks, games, players] = await Promise.all([run("decks"), run("games"), run("players")]);
+  return jsonResponse({ season, awards, decks, games, players }, 200, { "Cache-Control": "no-store" });
+}
+
+// Starts .github/workflows/season-video.yml, which renders the season's video
+// and publishes it to the app. Best-effort like every other dispatch: without
+// a video the Closing Ceremony just opens on its step-by-step trophies, and
+// the workflow can be run by hand.
+async function requestSeasonVideo(env, seasonId) {
+  const err = await dispatchGithubEvent(env, "season-video", { season: seasonId });
+  if (err) throw new Error(err);
+}
+
 // Freezes a season's winners permanently the first time it's read as
 // concluded (called from handleAchievements right after it computes real
 // winners for an inactive season) -- see the Trophy Case feature. A
@@ -4995,7 +5050,7 @@ async function mintSeasonAwardsIfNeeded(env, seasonId, computed) {
   const { count } = await env.DB.prepare(
     "SELECT COUNT(*) AS count FROM season_awards WHERE season_id = ?"
   ).bind(seasonId).first();
-  if (count > 0) return;
+  if (count > 0) return false;
 
   // One row per winner; co-winners of a shared trophy carry the same runner-up.
   const inserts = computed.flatMap(c => c.winners.map(w => env.DB.prepare(`
@@ -5009,16 +5064,24 @@ async function mintSeasonAwardsIfNeeded(env, seasonId, computed) {
     c.runnerUp ? c.runnerUp.display : null,
   )));
   if (inserts.length) await env.DB.batch(inserts);
+  return inserts.length > 0;
 }
 
 // Everything a season close needs, in one place: compute the context,
 // every winner and runner-up, and mint them. Used by handleAchievements
 // (lazy, on first read of a finished season) and handleSeasonClose (eager,
 // at the moment of closing).
-async function computeAndMintSeason(env, seasonId) {
+// Whichever of them really mints also starts the season's video, so it gets
+// made exactly once however the season ended. (execCtx is the Workers
+// ExecutionContext; the dispatch never holds up the response.)
+async function computeAndMintSeason(env, seasonId, execCtx) {
   const achievementCtx = await gatherAchievementContext(env, seasonId);
   const computed = computeSeasonAchievements(achievementCtx);
-  await mintSeasonAwardsIfNeeded(env, seasonId, computed);
+  if (await mintSeasonAwardsIfNeeded(env, seasonId, computed)) {
+    execCtx.waitUntil(requestSeasonVideo(env, seasonId).catch(err => {
+      console.error(`season-video dispatch failed for season ${seasonId}:`, err);
+    }));
+  }
   return { achievementCtx, computed };
 }
 
@@ -5039,7 +5102,7 @@ async function computeAndMintSeason(env, seasonId) {
 // itself fails, this fails toward HIDDEN, not revealed -- wrongly hiding
 // a finished season's winners for a moment is a much smaller cost than
 // spoiling an in-progress one.
-async function handleAchievements(request, env, session) {
+async function handleAchievements(request, env, session, ctx) {
   const url = new URL(request.url);
   const seasonParam = url.searchParams.get("season");
 
@@ -5073,7 +5136,7 @@ async function handleAchievements(request, env, session) {
   if (seasonActive) {
     achievements = ACHIEVEMENTS.map(a => ({ id: a.id, title: a.title, emblem: emblemUrl(a.emblem), description: a.description, winner: null, winners: [] }));
   } else {
-    const { computed } = await computeAndMintSeason(env, seasonId);
+    const { computed } = await computeAndMintSeason(env, seasonId, ctx);
     // What was minted is what shows, same as the Trophy Case: seasons minted
     // before ties were shared keep the one winner they recorded. Computed
     // winners only fill in achievements that season never minted.
@@ -6903,6 +6966,11 @@ export default {
     const INTERNAL_KEY_PATHS = new Set(["/players", "/games", "/deck-win-rates"]);
     const usingInternalKey = isValidInternalKey && request.method === "GET" && INTERNAL_KEY_PATHS.has(url.pathname);
 
+    // Internal key only: no signed-in player needs the video's raw data.
+    if (request.method === "GET" && url.pathname === "/season-video-data") {
+      return isValidInternalKey ? handleSeasonVideoData(env, url) : jsonResponse({ error: "Forbidden" }, 403);
+    }
+
     let session = null;
     if (!usingInternalKey) {
       session = await requireSession(request, env);
@@ -7008,7 +7076,7 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/achievements") {
-      return handleAchievements(request, env, session);
+      return handleAchievements(request, env, session, ctx);
     }
 
     if (request.method === "POST" && url.pathname === "/achievements/backfill") {

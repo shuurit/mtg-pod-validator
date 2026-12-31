@@ -3,24 +3,35 @@
 A Hyperframes (via Kinocut) composition that turns a closed season's trophies,
 decks and games into a ~110s MTG-themed recap video.
 
+## It runs by itself
+
+When a season's trophies lock in (normally the moment it's closed), the relay
+starts `.github/workflows/season-video.yml`, which builds the video from the
+locked-in results, checks it, and publishes it to `videos/`. Until it's there
+the Closing Ceremony opens on the step-by-step trophies instead. If it fails,
+or a video needs remaking, run it by hand: Actions tab → Season Video → Run
+workflow, with the season's id. Turn "publish" off to only get a download.
+
+It needs nothing beyond what the Discord report already uses: the Worker's
+`GITHUB_TOKEN` and the `RELAY_INTERNAL_KEY` repo secret.
+
+## Making one locally
+
 ```bash
 npm install
-node build-season.mjs        # most recently closed season (or: node build-season.mjs 4)
+node build-season.mjs 4                 # needs `npx wrangler login`; no id = most recently closed
 npx hyperframes snapshot --at 4,40,95   # spot-check frames
-npx hyperframes render -q high -o out/season-silent.mp4
-python music.py out/music.wav           # score, cues timed from season-data.js
+bash make-video.sh 4                    # out/season-4.mp4 and .jpg (needs ffmpeg, numpy, scipy)
+node publish-video.mjs 4                # copy into ../videos and list it in seasons.json
 ```
 
-Then loudness-normalize the score (`ffmpeg -i out/music.wav -af loudnorm=I=-16:TP=-1.5 out/music-master.wav`)
-and mux it onto the render with Kinocut's `video_add_audio`.
-
 `build-season.mjs` runs read-only SELECTs against the live D1 database through
-wrangler (needs `npx wrangler login`) and downloads commander art from Scryfall
-into `assets/art/`, and copies each awarded trophy's emblem from the repo's
-`emblems/` folder into `assets/emblems/`. Trophy names come from `ACHIEVEMENTS` in
-`cloudflare-worker/relay.js`. The video's length follows the data, so set
-`data-duration` on `#root` in `index.html` to match if the number of trophies
-changes.
+wrangler (or, with `RELAY_INTERNAL_KEY` set, asks the relay's
+`GET /season-video-data`), downloads commander art into `assets/art/`, and
+copies each awarded trophy's emblem from the repo's `emblems/` folder into
+`assets/emblems/`. The queries and trophy names come from `SEASON_VIDEO_SQL`
+and `ACHIEVEMENTS` in `cloudflare-worker/relay.js`. The video's length follows
+the number of trophies, so it also sets `data-duration` in `index.html`.
 
 Scenes: intro → The Battlefield (season totals) → The Command Zone (every
 commander played) → Battle Log (every game + wins) → one turn-phase per trophy
@@ -30,21 +41,12 @@ category (Upkeep → Cleanup) → The Hoard (trophy counts) → Final Judgment
 The soundtrack is `music.py`: an original procedural lo-fi fantasy loop
 (72 BPM, D minor; plucked lute arpeggios, pad, bass, soft beat, ocarina
 melody) with harp glissandos into each scene and a bell on every emblem
-reveal. Its scene timings mirror `index.html`, so change both together.
+reveal. Its scene timings mirror `index.html` (and the total
+in `build-season.mjs`), so change them together.
 
-## Publishing a season's video to the app
+## Where the app finds it
 
-The app's Closing Ceremony modal plays the video for any season listed in
-`CEREMONY_VIDEOS` in `app.js`. The files live in the repo's `videos/` folder
-and are served by GitHub Pages next to `emblems/`. To add a season:
-
-```bash
-# ~10 MB at 1080p; +faststart lets it start playing before it fully downloads
-ffmpeg -i out/season-N-closing-ceremony.mp4 -c:v libx264 -preset slow -crf 26 -tune animation \
-  -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart ../videos/season-N.mp4
-# poster: a frame from the intro title card (not the podium, so it doesn't spoil the winner)
-ffmpeg -ss 4.5 -i ../videos/season-N.mp4 -frames:v 1 -vf scale=1280:-2 -q:v 4 ../videos/season-N.jpg
-```
-
-Then add `N: { src: "videos/season-N.mp4", poster: "videos/season-N.jpg" }`
-to `CEREMONY_VIDEOS` (keyed by the season's id), and bump `app.js?v=` in `index.html`.
+The Closing Ceremony plays the video for any season listed in
+`videos/seasons.json`, keyed by the season's id. The files are served by GitHub
+Pages next to `emblems/`. Each link carries a hash of its file, so a remade
+video replaces the old one on phones that already played it.
