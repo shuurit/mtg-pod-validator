@@ -64,6 +64,29 @@ const players = q(`
   FROM game_results r JOIN games g ON g.id = r.game_id JOIN players p ON p.id = r.player_id
   WHERE g.season_id = ${sid} GROUP BY p.id ORDER BY wins DESC, kos DESC`);
 
+// Decks whose commander never synced from playgroup.gg have no art or colors
+// in D1, which left a blank tile. Look those up on Scryfall by deck name;
+// partner decks are named "A/B", so use A's art and both cards' colors.
+const scryfallHeaders = { "User-Agent": "mtg-pod-validator-season-video/1.0", Accept: "application/json" };
+async function scryfallCard(name) {
+  const res = await fetch("https://api.scryfall.com/cards/named?exact=" + encodeURIComponent(name), { headers: scryfallHeaders });
+  await new Promise((r) => setTimeout(r, 100));
+  return res.ok ? res.json() : null;
+}
+const lookedUp = {};
+for (const d of [...decks, ...games].filter((d) => !d.art)) {
+  if (!(d.deck in lookedUp)) {
+    const name = d.deck.replace(/\s*\([^)]*\)$/, ""); // "Eshki, Temur's Roar (Manny's)"
+    const whole = await scryfallCard(name);
+    const cards = whole ? [whole] : (await Promise.all(name.split("/").map((n) => n.trim()).filter(Boolean).map(scryfallCard))).filter(Boolean);
+    const art = cards.map((c) => (c.image_uris ?? c.card_faces?.[0]?.image_uris)?.art_crop).find(Boolean) ?? null;
+    if (!art) console.warn("no art found for", d.deck);
+    lookedUp[d.deck] = { art, ci: [..."WUBRG"].filter((k) => cards.some((c) => c.color_identity.includes(k))).join("") };
+  }
+  d.art = lookedUp[d.deck].art;
+  d.ci ||= lookedUp[d.deck].ci;
+}
+
 // Download each distinct art URL once.
 const artDir = path.join(here, "assets", "art");
 mkdirSync(artDir, { recursive: true });

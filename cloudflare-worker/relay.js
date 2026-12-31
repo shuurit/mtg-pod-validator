@@ -4629,7 +4629,8 @@ const ACHIEVEMENTS = [
       }, { minGames: MIN_GAMES_FOR_RATE });
       if (!winner) return null;
       const rows = byPlayer.find(p => p.playerId === winner.playerId).rows;
-      return { ...winner, display: `${Math.round(winner.value * 100)}% recovery rate (${sumField(rows, "disruptions")} disruptions)` };
+      const disruptions = sumField(rows, "disruptions");
+      return { ...winner, display: `${Math.round(winner.value * 100)}% recovery rate (${disruptions} disruption${disruptions === 1 ? "" : "s"})` };
     },
   },
   {
