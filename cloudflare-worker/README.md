@@ -7,8 +7,9 @@ Six secrets, the same list as the `Secrets:` block at the top of
 
 - **GITHUB_TOKEN** — fires a `repository_dispatch` event at the repo after
   a game is submitted (`POST /games`), to trigger the Discord-posting
-  workflow. Nothing else uses this token; it never touches repo contents
-  directly.
+  workflow, and after a season's trophies lock in, to trigger the
+  season-video workflow. Nothing else uses this token; it never touches
+  repo contents directly.
 - **PLAYGROUP_API_KEY** — reads playgroup.gg live (games, active-league
   membership, and full member/deck rosters) so the app doesn't need a
   manually-regenerated static file.
@@ -149,6 +150,11 @@ works without one.
   `season_awards` holds one row per winner. A tie for a podium place uses
   it up, so two players sharing 1st means no 2nd-place trophy. Powers the
   Trophies tab's Season Standings view.
+- `GET /season-video-data?season=<id>` — everything the closing-ceremony
+  video shows for one season. `X-Internal-Key` only (403 for everyone else,
+  signed in or not); 409 until that season's trophies are locked in. Read by
+  `.github/workflows/season-video.yml`, which the relay starts when it locks
+  a season's trophies. See `season-video/README.md`.
 - `POST /achievements/backfill[?force=true][&season=<id>][&after=<game id>]`
   — one-time (safe-to-rerun) pass that fills in `game_event_stats` (plus
   `games.duration_seconds`/`total_rounds` and the league Elo on

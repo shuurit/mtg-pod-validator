@@ -2239,7 +2239,8 @@ function initAchievementsTab() {
 
   const ceremonyBtn = document.getElementById("ceremony-btn");
   if (ceremonyBtn) {
-    ceremonyBtn.addEventListener("click", () => {
+    ceremonyBtn.addEventListener("click", async () => {
+      await loadCeremonyVideos();
       if (!lastAchievementsData) return;
       const season = lastAchievementsData.seasons.find(s => s.id === lastAchievementsData.seasonId);
       showClosingCeremonyModal(lastAchievementsData.achievements, season ? season.label : "", lastAchievementsData.seasonId);
@@ -5503,13 +5504,20 @@ document.getElementById("reveal-modal")?.addEventListener("click", e => {
 let ceremonySteps = []; // achievements with a real winner, this season only
 let ceremonyIndex = 0;
 
-// Rendered recap videos (made with season-video/, compressed and committed
-// under videos/), keyed by season id. A season listed here opens its
-// ceremony on the video, with the paced steps one button away; any other
-// season opens straight on the steps, same as before.
-const CEREMONY_VIDEOS = {
-  3: { src: "videos/season-3.mp4", poster: "videos/season-3.jpg" },
-};
+// Rendered recap videos, keyed by season id: videos/seasons.json, which
+// .github/workflows/season-video.yml adds to a few minutes after a season
+// closes. A season listed there opens its ceremony on the video, with the
+// paced steps one button away; any other season (or one whose video isn't
+// ready yet) opens straight on the steps.
+let ceremonyVideos = {};
+async function loadCeremonyVideos() {
+  try {
+    const res = await fetch("videos/seasons.json", { cache: "no-cache", signal: AbortSignal.timeout(2500) });
+    if (res.ok) ceremonyVideos = await res.json();
+  } catch {
+    // Offline or slow: keep whatever was loaded before, or fall back to the steps.
+  }
+}
 
 // "film" shows the video; "steps" shows the paced trophy walk-through.
 function setCeremonyMode(mode) {
@@ -5549,7 +5557,7 @@ function showClosingCeremonyModal(achievements, seasonLabel, seasonId) {
   const title = document.getElementById("ceremony-title");
   if (title) title.textContent = `${seasonLabel} Closing Ceremony`;
   ceremonyTransitionTarget = null;
-  const film = CEREMONY_VIDEOS[seasonId];
+  const film = ceremonyVideos[seasonId];
   const video = document.getElementById("ceremony-video");
   if (video) {
     // Only touch src when the season changes, so reopening the same

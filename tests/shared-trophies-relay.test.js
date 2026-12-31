@@ -111,7 +111,7 @@ test("minting writes every co-winner; achievements and the Trophy Case show them
   assert.deepEqual(ann.history[0].sharedWith, ["Cat"]);
   assert.equal((await slotFor(3)).runnerUp.winnerName, "Ann and Cat");
 
-  const res = await relay.handleAchievements(new Request("https://x/achievements?season=4"), env, {});
+  const res = await relay.handleAchievements(new Request("https://x/achievements?season=4"), env, {}, { waitUntil() {} });
   const a = (await res.json()).achievements.find(x => x.id === "most-knockouts-game");
   assert.deepEqual(a.winners.map(w => w.name), ["Ann", "Cat"]);
   assert.equal(a.winner.name, "Ann");
@@ -121,7 +121,7 @@ test("a season minted with one winner per tie keeps showing just that one", asyn
   const db = seededDb();
   const stats = db.prepare("INSERT INTO season_awards (season_id, achievement_id, player_id, value, display, runner_up_player_id, runner_up_value, runner_up_display) VALUES (3, 'most-decks', 1, 13, '13 different decks', 2, 13, '13 different decks')");
   stats.run();
-  const res = await relay.handleAchievements(new Request("https://x/achievements?season=3"), { DB: d1(db) }, {});
+  const res = await relay.handleAchievements(new Request("https://x/achievements?season=3"), { DB: d1(db) }, {}, { waitUntil() {} });
   const a = (await res.json()).achievements.find(x => x.id === "most-decks");
   assert.deepEqual(a.winners.map(w => w.name), ["Cat"]);
 });
@@ -141,4 +141,41 @@ test("the migration keeps every row and matches schema.sql", () => {
   assert.deepEqual(all(), before);
   assert.deepEqual(shape(), wanted);
   db.exec("INSERT INTO season_awards (season_id, achievement_id, player_id, display) VALUES (3, 'most-decks', 2, 'x')");
+});
+
+test("locking in a season's trophies starts its video once; a failed dispatch is only logged", async () => {
+  const db = seededDb();
+  db.exec("PRAGMA foreign_keys = OFF");
+  db.exec("INSERT INTO games (id, season_id, game_num, played_at, pod_size) VALUES (1, 4, 1, '2026-12-01', 2)");
+  db.exec("INSERT INTO game_event_stats (game_id, player_id, knockouts) VALUES (1, 1, 2)");
+  const env = { DB: d1(db), GITHUB_TOKEN: "t" };
+  const calls = [], waits = [];
+  const execCtx = { waitUntil: p => waits.push(p) };
+  relay.fetch = async (url, init) => { calls.push([url, JSON.parse(init.body)]); return new Response("nope", { status: 500 }); };
+  relay.console = { ...console, error() {} };
+  await relay.computeAndMintSeason(env, 4, execCtx);
+  await relay.computeAndMintSeason(env, 4, execCtx);
+  await Promise.all(waits);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][0], /mtg-pod-validator\/dispatches$/);
+  assert.deepEqual(calls[0][1], { event_type: "season-video", client_payload: { season: 4 } });
+});
+
+test("video data needs the internal key and refuses a season that isn't locked in", async () => {
+  const db = seededDb();
+  relay.isRateLimited = async () => false;
+  const env = { DB: d1(db), INTERNAL_API_KEY: "k" };
+  const get = (q, key) => relay.worker.fetch(new Request(`https://x/season-video-data?season=${q}`, { headers: key ? { "X-Internal-Key": key } : {} }), env, { waitUntil() {} });
+  assert.equal((await get(4)).status, 403);
+  assert.equal((await get(4, "wrong")).status, 403);
+  assert.equal((await get("x", "k")).status, 400);
+  assert.equal((await get(9, "k")).status, 404);
+  assert.equal((await get(4, "k")).status, 409);
+  db.exec("INSERT INTO season_awards (season_id, achievement_id, player_id, display) VALUES (4, 'most-decks', 1, 'x'), (4, 'most-decks', 2, 'x')");
+  const res = await get(4, "k");
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.season.label, "Season 4");
+  assert.deepEqual(data.awards.map(a => a.winner), ["Cat", "Ann"]);
+  assert.deepEqual([data.decks, data.games, data.players], [[], [], []]);
 });
