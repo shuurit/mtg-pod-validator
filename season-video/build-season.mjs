@@ -39,11 +39,27 @@ for (const m of block.matchAll(/id: "([^"]+)",\s*category: "([^"]+)",\s*title: "
   defs[m[1]] = { category: m[2], title: m[3], description: m[4] };
 }
 
-const awards = q(`
+const awardRows = q(`
   SELECT a.achievement_id id, p.name winner, a.display, rp.name runnerUp, a.runner_up_display runnerUpDisplay
   FROM season_awards a JOIN players p ON p.id = a.player_id
   LEFT JOIN players rp ON rp.id = a.runner_up_player_id
-  WHERE a.season_id = ${sid}`).map((a) => ({ ...a, ...defs[a.id] }));
+  WHERE a.season_id = ${sid} ORDER BY a.rowid`).map((a) => ({ ...a, ...defs[a.id] }));
+
+// A tied trophy is shared: season_awards has a row per winner, the video one
+// trophy naming all of them (`winner`), each counted in the Hoard (`winners`).
+const awards = [];
+for (const { winner, display, ...a } of awardRows) {
+  let t = awards.find((x) => x.id === a.id);
+  if (!t) awards.push((t = { ...a, winners: [], displays: [] }));
+  t.winners.push(winner);
+  if (!t.displays.includes(display)) t.displays.push(display);
+}
+for (const t of awards) {
+  t.winners.sort();
+  t.winner = t.winners.length < 2 ? t.winners[0] : t.winners.slice(0, -1).join(", ") + " & " + t.winners.at(-1);
+  t.display = t.displays.join(" / ");
+  delete t.displays;
+}
 
 const decks = q(`
   SELECT d.name deck, p.name player, d.color_identity ci, d.commander_art_url art,

@@ -1,0 +1,144 @@
+// Tied trophies are shared (cloudflare-worker/relay.js): computing co-winners,
+// minting a row for each, and what GET /achievements, the Trophy Case and the
+// season-close announcement show. Real schema.sql in memory; all of relay.js
+// is loaded, since these paths touch most of the trophy code.
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { DatabaseSync } = require("node:sqlite");
+
+const DIR = path.join(__dirname, "..", "cloudflare-worker");
+const read = f => fs.readFileSync(path.join(DIR, f), "utf8");
+const relay = vm.createContext({ console, URL, Response, Request, Headers, TextEncoder, TextDecoder, crypto, fetch: () => { throw new Error("no network"); }, setTimeout });
+vm.runInContext(read("relay.js").replace(/^export default /m, "var worker = ") + "\nvar TROPHIES = ACHIEVEMENTS;", relay);
+const plain = x => JSON.parse(JSON.stringify(x));
+
+function d1(db) {
+  const stmt = (sql, params = []) => ({
+    sql, params,
+    bind: (...p) => stmt(sql, p),
+    first: async () => db.prepare(sql).get(...params) ?? null,
+    all: async () => ({ results: db.prepare(sql).all(...params) }),
+  });
+  return { prepare: sql => stmt(sql), batch: async list => { for (const s of list) db.prepare(s.sql).run(...s.params); } };
+}
+
+// Ann, Bea and Cat with only trophy-relevant rows; ctx is what
+// gatherAchievementContext would return.
+const NAMES = { 1: "Cat", 2: "Ann", 3: "Bea", 4: "Dee" };
+function ctxOf({ rates = {}, event = [], results = [] }) {
+  const eventStats = event.map(([player_id, row], i) => ({ game_id: i + 1, player_id, name: NAMES[player_id], ...row }));
+  return {
+    eventStats,
+    eventStatsByPlayer: relay.groupByPlayer(eventStats),
+    gameResults: results.map(([player_id, row], i) => ({ game_id: i + 1, player_id, name: NAMES[player_id], ...row })),
+    rankings: Object.entries(rates).map(([id, rate]) => ({ playerId: Number(id), player: NAMES[id], rate, wins: 1, losses: 1 })).sort((a, b) => b.rate - a.rate),
+  };
+}
+const pick = (ctx, id) => {
+  const c = relay.computeSeasonAchievements(ctx).find(x => x.id === id);
+  return { winners: plain(c.winners.map(w => w.name)), runnerUp: c.runnerUp ? c.runnerUp.name : null };
+};
+
+test("a clear winner stays the only one", () => {
+  const ctx = ctxOf({ event: [[1, { knockouts: 3 }], [2, { knockouts: 2 }]] });
+  assert.deepEqual(pick(ctx, "most-knockouts-game"), { winners: ["Cat"], runnerUp: "Ann" });
+});
+
+test("everyone tied at the top wins, and the runner-up is the next one down", () => {
+  const ctx = ctxOf({ event: [[1, { knockouts: 3 }], [2, { knockouts: 3 }], [3, { knockouts: 3 }], [4, { knockouts: 1 }]] });
+  assert.deepEqual(pick(ctx, "most-knockouts-game"), { winners: ["Ann", "Bea", "Cat"], runnerUp: "Dee" });
+});
+
+test("the same player matching their own best twice isn't a tie", () => {
+  const ctx = ctxOf({ event: [[1, { knockouts: 3 }], [1, { knockouts: 3 }], [2, { knockouts: 1 }]] });
+  assert.deepEqual(pick(ctx, "most-knockouts-game"), { winners: ["Cat"], runnerUp: "Ann" });
+});
+
+test("nobody left means no runner-up", () => {
+  const ctx = ctxOf({ event: [[1, { knockouts: 2 }], [2, { knockouts: 2 }]] });
+  assert.deepEqual(pick(ctx, "most-knockouts-game"), { winners: ["Ann", "Cat"], runnerUp: null });
+});
+
+test("averages that only round the same are not shared", () => {
+  const fun = (id, ...ratings) => ratings.map(fun_rating => [id, { fun_rating }]);
+  const ctx = ctxOf({ event: [...fun(1, 4, 4, 4, 4, 5, 4, 4), ...fun(2, 4, 4, 4, 4, 4, 5, 4, 4)] });
+  assert.deepEqual(pick(ctx, "most-fun"), { winners: ["Cat"], runnerUp: "Ann" });
+});
+
+test("podium ties share the place and use up the next one", () => {
+  const podium = rates => ["season-champion", "second-place", "third-place"].map(id => pick(ctxOf({ rates }), id).winners);
+  assert.deepEqual(podium({ 1: 0.4, 2: 0.3, 3: 0.2, 4: 0.1 }), [["Cat"], ["Ann"], ["Bea"]]);
+  assert.deepEqual(podium({ 1: 0.4, 2: 0.4, 3: 0.2, 4: 0.1 }), [["Ann", "Cat"], [], ["Bea"]]);
+  assert.deepEqual(podium({ 1: 0.4, 2: 0.3, 3: 0.3, 4: 0.1 }), [["Cat"], ["Ann", "Bea"], []]);
+  assert.deepEqual(podium({ 1: 0.4, 2: 0.3, 3: 0.2, 4: 0.2 }), [["Cat"], ["Ann"], ["Bea", "Dee"]]);
+});
+
+test("a shared trophy counts for each winner in the biggest haul", () => {
+  const w = id => ({ playerId: id, name: NAMES[id] });
+  const haul = relay.computeTrophyHaul([{ winners: [w(1), w(2)] }, { winners: [w(1)] }, { winners: [w(2)] }, { winners: [] }]);
+  assert.equal(haul.count, 2);
+  assert.deepEqual(plain(haul.players.map(p => p.playerName)), ["Ann", "Cat"]);
+});
+
+function seededDb() {
+  const db = new DatabaseSync(":memory:");
+  db.exec(read("schema.sql"));
+  db.exec("PRAGMA foreign_keys = OFF");
+  for (const [id, name] of Object.entries(NAMES)) db.prepare("INSERT INTO players (id, name, playgroup_user_id, active) VALUES (?, ?, ?, 1)").run(Number(id), name, `u${id}`);
+  db.exec("INSERT INTO seasons (id, label, closed_at) VALUES (3, 'Season 3', '2026-09-26'), (4, 'Season 4', '2026-12-31')");
+  return db;
+}
+
+test("minting writes every co-winner; achievements and the Trophy Case show them", async () => {
+  const db = seededDb();
+  const env = { DB: d1(db) };
+  const computed = relay.computeSeasonAchievements(ctxOf({ event: [[1, { knockouts: 3 }], [2, { knockouts: 3 }], [3, { knockouts: 2 }]] }));
+  await relay.mintSeasonAwardsIfNeeded(env, 4, computed);
+  await relay.mintSeasonAwardsIfNeeded(env, 4, computed); // already minted: no-op
+  const rows = db.prepare("SELECT player_id, runner_up_player_id FROM season_awards WHERE achievement_id = 'most-knockouts-game' ORDER BY player_id").all();
+  assert.deepEqual(plain(rows), [{ player_id: 1, runner_up_player_id: 3 }, { player_id: 2, runner_up_player_id: 3 }]);
+
+  const slotFor = async id => {
+    const res = await relay.handleTrophyCase(new Request(`https://x/trophy-case?player=${id}`), env, { playerId: id });
+    return (await res.json()).slots.find(s => s.id === "most-knockouts-game");
+  };
+  const ann = await slotFor(2);
+  assert.equal(ann.count, 1);
+  assert.equal(ann.holders, 2);
+  assert.deepEqual(ann.history[0].sharedWith, ["Cat"]);
+  assert.equal((await slotFor(3)).runnerUp.winnerName, "Ann and Cat");
+
+  const res = await relay.handleAchievements(new Request("https://x/achievements?season=4"), env, {});
+  const a = (await res.json()).achievements.find(x => x.id === "most-knockouts-game");
+  assert.deepEqual(a.winners.map(w => w.name), ["Ann", "Cat"]);
+  assert.equal(a.winner.name, "Ann");
+});
+
+test("a season minted with one winner per tie keeps showing just that one", async () => {
+  const db = seededDb();
+  const stats = db.prepare("INSERT INTO season_awards (season_id, achievement_id, player_id, value, display, runner_up_player_id, runner_up_value, runner_up_display) VALUES (3, 'most-decks', 1, 13, '13 different decks', 2, 13, '13 different decks')");
+  stats.run();
+  const res = await relay.handleAchievements(new Request("https://x/achievements?season=3"), { DB: d1(db) }, {});
+  const a = (await res.json()).achievements.find(x => x.id === "most-decks");
+  assert.deepEqual(a.winners.map(w => w.name), ["Cat"]);
+});
+
+test("the migration keeps every row and matches schema.sql", () => {
+  const db = seededDb();
+  const shape = () => plain(db.prepare("PRAGMA table_info(season_awards)").all());
+  const wanted = shape();
+  db.exec("DROP TABLE season_awards");
+  db.exec(`CREATE TABLE season_awards (season_id INTEGER NOT NULL REFERENCES seasons(id), achievement_id TEXT NOT NULL, player_id INTEGER NOT NULL REFERENCES players(id), value REAL, display TEXT NOT NULL, minted_at TEXT NOT NULL DEFAULT (datetime('now')), runner_up_player_id INTEGER REFERENCES players(id), runner_up_value REAL, runner_up_display TEXT, PRIMARY KEY (season_id, achievement_id));
+    CREATE INDEX idx_season_awards_player ON season_awards(player_id);
+    CREATE INDEX idx_season_awards_runner_up ON season_awards(runner_up_player_id);
+    INSERT INTO season_awards VALUES (3, 'most-decks', 1, 13, '13 different decks', '2026-09-26', 2, 13, '13 different decks'), (3, 'wooden-spoon', 2, 4, '4 last-place finishes', '2026-09-26', NULL, NULL, NULL);`);
+  const all = () => plain(db.prepare("SELECT * FROM season_awards ORDER BY achievement_id").all());
+  const before = all();
+  db.exec(read("migration_2026_12_shared_trophies.sql"));
+  assert.deepEqual(all(), before);
+  assert.deepEqual(shape(), wanted);
+  db.exec("INSERT INTO season_awards (season_id, achievement_id, player_id, display) VALUES (3, 'most-decks', 2, 'x')");
+});

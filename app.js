@@ -1537,7 +1537,8 @@ function showTrophyDetailModal(id) {
     const list = tcEl("ol", "tc-history");
     for (const h of slot.history) {
       const li = tcEl("li");
-      li.appendChild(tcEl("span", null, h.seasonLabel));
+      const shared = (h.sharedWith || []).map(n => ({ name: n }));
+      li.appendChild(tcEl("span", null, `${h.seasonLabel}${shared.length ? ` (shared with ${trophyWinnerNames(shared)})` : ""}`));
       li.appendChild(tcEl("b", null, h.display));
       list.appendChild(li);
     }
@@ -1902,6 +1903,21 @@ function renderAchievementsSeasonSelect(seasons, seasonId) {
 // data yet" for an already-concluded season -- two different states that
 // both arrive as winner: null, so the message has to come from
 // seasonActive, not from the achievement itself.
+// A tied trophy is shared, so it can have several winners. `winners` falls
+// back to the single `winner` a not-yet-updated relay sends.
+function trophyWinners(a) {
+  return a.winners && a.winners.length ? a.winners : a.winner ? [a.winner] : [];
+}
+function trophyWinnerNames(winners) {
+  const names = winners.map(w => w.name);
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} & ${names[names.length - 1]}`;
+}
+// Tied on the value, but the text can still differ (a 100% rate over 2
+// games and over 5), so each distinct one is shown.
+function trophyWinnerDisplay(winners) {
+  return [...new Set(winners.map(w => w.display))].join(" / ");
+}
+
 // ---------- The medal case: trophies as medals under glass ----------
 // Every trophy is its emblem -- already a struck, framed medallion -- set on
 // a small glass plinth: lit from above in its category's colour, named
@@ -2059,24 +2075,26 @@ function renderAchievements(achievements, seasonActive) {
   const setCode = season ? season.label : "";
   const total = String(achievements.length).padStart(3, "0");
   const cardFor = (a, i) => {
-    const winner = a.winner;
+    const winners = trophyWinners(a);
+    const winner = winners.length > 0;
+    const mine = winners.some(w => w.playerId === myId);
     const el = buildTrophyMedal({
       id: a.id,
       title: a.title,
       description: a.description,
       emblem: a.emblem,
       category: trophyCategoryById.get(a.id),
-      flavor: winner ? `${winner.name}, ${winner.display}` : seasonActive ? "Revealed when the season ends." : "No data yet.",
-      holder: winner ? (winner.playerId === myId ? "You" : winner.name) : null,
+      flavor: winner ? `${trophyWinnerNames(winners)}, ${trophyWinnerDisplay(winners)}` : seasonActive ? "Revealed when the season ends." : "No data yet.",
+      holder: winner ? trophyWinnerNames(winners.map(w => (w.playerId === myId ? { ...w, name: "You" } : w))) : null,
       sealed: !winner && seasonActive,
       locked: !winner && !seasonActive,
-      held: !!winner && winner.playerId === myId,
+      held: mine,
       collector: `${setCode ? setCode + " · " : ""}${String(i + 1).padStart(3, "0")}/${total}`,
     });
     el.classList.add("tc-card");
     el.tabIndex = 0;
     el.setAttribute("role", "button");
-    el.setAttribute("aria-label", `${a.title}${winner ? `, held by ${winner.name}` : ""}. Show the medal.`);
+    el.setAttribute("aria-label", `${a.title}${winner ? `, held by ${trophyWinnerNames(winners)}` : ""}. Show the medal.`);
     return el;
   };
 
@@ -5615,10 +5633,11 @@ function renderCeremonyStep(index) {
   winnerRow.className = "trophy-winner ceremony-winner";
   const name = document.createElement("span");
   name.className = "trophy-winner-name";
-  name.textContent = achievement.winner.name;
+  const winners = trophyWinners(achievement);
+  name.textContent = trophyWinnerNames(winners);
   const value = document.createElement("span");
   value.className = "trophy-winner-value";
-  value.textContent = achievement.winner.display;
+  value.textContent = trophyWinnerDisplay(winners);
   winnerRow.appendChild(name);
   winnerRow.appendChild(value);
   step.appendChild(winnerRow);
@@ -5827,12 +5846,12 @@ function drawRecapCard(canvas, wonAchievements, seasonLabel) {
     ctx.fillStyle = accent;
     ctx.font = `600 24px ${bodyFont}`;
     ctx.textAlign = "right";
-    ctx.fillText(a.winner.name, width - 60, y);
+    ctx.fillText(trophyWinnerNames(trophyWinners(a)), width - 60, y);
     ctx.textAlign = "left";
 
     ctx.fillStyle = muted;
     ctx.font = `400 18px ${bodyFont}`;
-    ctx.fillText(a.winner.display, 60, y + 26);
+    ctx.fillText(trophyWinnerDisplay(trophyWinners(a)), 60, y + 26);
 
     y += rowHeight;
   }
