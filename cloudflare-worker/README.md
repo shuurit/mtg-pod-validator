@@ -144,7 +144,11 @@ works without one.
   played, and revealed once it's closed (`POST /seasons/close`) or
   playgroup.gg's active league moves on. The first read of a finished
   season also locks its winners and runner-ups into `season_awards` for
-  good. Powers the Trophies tab's Season Standings view.
+  good. An exact tie is shared: `winners` lists everyone who won that
+  trophy (`winner` is just the first, for older clients), and
+  `season_awards` holds one row per winner. A tie for a podium place uses
+  it up, so two players sharing 1st means no 2nd-place trophy. Powers the
+  Trophies tab's Season Standings view.
 - `POST /achievements/backfill[?force=true][&season=<id>][&after=<game id>]`
   — one-time (safe-to-rerun) pass that fills in `game_event_stats` (plus
   `games.duration_seconds`/`total_rounds` and the league Elo on
@@ -166,7 +170,7 @@ works without one.
   closed season, read from `season_awards` (`player` defaults to the
   signed-in player). One slot per current achievement, each with
   `category` (its shelf), `won`/`count`, `history` (every season won, with
-  its value), `holders` (how many players have ever won it), `runnerUp`
+  its value and `sharedWith`, the names of any co-winners), `holders` (how many players have ever won it), `runnerUp`
   (locked slots only: the latest season this player finished second, and
   who won), `status` (`new`/`defending`/`dethroned`, comparing the two most
   recent closed seasons; `null` until there are two), and `pinned`. Also

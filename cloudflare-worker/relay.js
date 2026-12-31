@@ -4313,6 +4313,7 @@ const ACHIEVEMENTS = [
     compute(ctx) {
       const second = ctx.rankings[1];
       if (!second || second.wins + second.losses === 0) return null;
+      if (second.rate === ctx.rankings[0].rate) return null; // shared 1st place, so there is no 2nd
       return {
         playerId: second.playerId,
         name: second.player,
@@ -4330,6 +4331,7 @@ const ACHIEVEMENTS = [
     compute(ctx) {
       const third = ctx.rankings[2];
       if (!third || third.wins + third.losses === 0) return null;
+      if (third.rate === ctx.rankings[1].rate) return null; // tied into the place above
       return {
         playerId: third.playerId,
         name: third.player,
@@ -4629,7 +4631,8 @@ const ACHIEVEMENTS = [
       }, { minGames: MIN_GAMES_FOR_RATE });
       if (!winner) return null;
       const rows = byPlayer.find(p => p.playerId === winner.playerId).rows;
-      return { ...winner, display: `${Math.round(winner.value * 100)}% recovery rate (${sumField(rows, "disruptions")} disruptions)` };
+      const disruptions = sumField(rows, "disruptions");
+      return { ...winner, display: `${Math.round(winner.value * 100)}% recovery rate (${disruptions} disruption${disruptions === 1 ? "" : "s"})` };
     },
   },
   {
@@ -4769,18 +4772,28 @@ function ctxWithoutPlayer(ctx, playerId) {
   };
 }
 
-// Winner and runner-up for every achievement, in ACHIEVEMENTS order. The
-// filtered context is built once per distinct winner (one player can win
-// a dozen trophies in a season).
+// Winners and runner-up for every achievement, in ACHIEVEMENTS order. A tie
+// is shared: everyone whose value exactly equals the best one wins it, and
+// the runner-up is the best of whoever is left. Found by taking the winner
+// out and computing again until the value changes, so no compute() has to
+// know about ties. Ties are on the real value, not the rounded `display`
+// (two 4.4 averages can differ further down). Alphabetical, so the order
+// never depends on what order D1 returned the rows in.
 function computeSeasonAchievements(ctx) {
-  const withoutByPlayer = new Map();
+  const ctxByExcluded = new Map([["", ctx]]);
   return ACHIEVEMENTS.map(a => {
-    const winner = a.compute(ctx);
-    if (!winner) return { id: a.id, winner: null, runnerUp: null };
-    if (!withoutByPlayer.has(winner.playerId)) {
-      withoutByPlayer.set(winner.playerId, ctxWithoutPlayer(ctx, winner.playerId));
+    const winners = [];
+    let rest = ctx;
+    let next = a.compute(rest);
+    while (next && (!winners.length || next.value === winners[0].value)) {
+      winners.push(next);
+      const key = winners.map(w => w.playerId).sort((x, y) => x - y).join(",");
+      if (!ctxByExcluded.has(key)) ctxByExcluded.set(key, ctxWithoutPlayer(rest, next.playerId));
+      rest = ctxByExcluded.get(key);
+      next = a.compute(rest);
     }
-    return { id: a.id, winner, runnerUp: a.compute(withoutByPlayer.get(winner.playerId)) };
+    winners.sort((x, y) => x.name.localeCompare(y.name));
+    return { id: a.id, winners, runnerUp: next };
   });
 }
 
@@ -4824,15 +4837,16 @@ async function gatherSeasonWinnersData(env, seasonId, precomputed = null) {
 
   const deckDataByPlayerName = new Map(deckWinRatesData.players.map(p => [p.player, p]));
 
-  // Fixed index 0/1/2, exactly like season-champion/second-place/third-place's
-  // own compute(ctx) -- not "skip empty slots and compact" -- so this always
-  // agrees with the Trophy Case even in the same edge cases.
-  const placements = [0, 1, 2].map(i => {
-    const r = achievementCtx.rankings[i];
-    if (!r || r.wins + r.losses === 0) return null;
+  // Place is 1 + how many players finished strictly ahead, so tied players
+  // share a place and the next one is skipped -- the same rule season-champion/
+  // second-place/third-place share their trophies by, so this always agrees
+  // with the Trophy Case.
+  const placements = achievementCtx.rankings.map(r => {
+    const place = 1 + achievementCtx.rankings.filter(o => o.rate > r.rate).length;
+    if (place > 3 || r.wins + r.losses === 0) return null;
     const deckData = deckDataByPlayerName.get(r.player);
     return {
-      place: i + 1,
+      place,
       playerId: r.playerId,
       playerName: r.player,
       winRate: r.rate,
@@ -4865,15 +4879,16 @@ async function gatherSeasonWinnersData(env, seasonId, precomputed = null) {
 }
 
 // Who won the most trophies in one season: every player tied at the top,
-// alphabetical. `computed` comes from computeSeasonAchievements, so it only
+// alphabetical. A shared trophy counts in full for each of its winners. `computed` comes from computeSeasonAchievements, so it only
 // ever covers current achievements.
 function computeTrophyHaul(computed) {
   const byPlayer = new Map();
   for (const c of computed) {
-    if (!c.winner) continue;
-    const entry = byPlayer.get(c.winner.playerId) || { playerId: c.winner.playerId, playerName: c.winner.name, count: 0 };
-    entry.count++;
-    byPlayer.set(c.winner.playerId, entry);
+    for (const w of c.winners) {
+      const entry = byPlayer.get(w.playerId) || { playerId: w.playerId, playerName: w.name, count: 0 };
+      entry.count++;
+      byPlayer.set(w.playerId, entry);
+    }
   }
   if (!byPlayer.size) return null;
   const top = Math.max(...[...byPlayer.values()].map(e => e.count));
@@ -4905,7 +4920,7 @@ function formatSeasonWinnersMessage(data) {
   }
   if (data.haul) {
     const names = data.haul.players.map(mention);
-    const who = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+    const who = joinNames(names);
     const each = names.length > 1 ? " each" : "";
     const noun = data.haul.count === 1 ? "trophy" : "trophies";
     lines.push("", `🏆 Biggest haul: ${who}${each} walk away with **${data.haul.count} ${noun}**! Tonk Tonk need bigger shelf!`);
@@ -4966,7 +4981,7 @@ async function handleDebugSeasonWinners(request, env) {
 // COUNT short-circuit makes every read after the first one this season
 // free, and doubles as the race guard: two near-simultaneous first-reads
 // both pass this check, but the INSERT OR IGNORE + (season_id,
-// achievement_id) PRIMARY KEY below makes the loser of that race a
+// achievement_id, player_id) PRIMARY KEY below makes the loser of that race a
 // no-op per row rather than a duplicate or an error, same reasoning
 // resolveSeasonId's own INSERT OR IGNORE already relies on. Takes the
 // computeSeasonAchievements result this same request already built rather
@@ -4982,16 +4997,17 @@ async function mintSeasonAwardsIfNeeded(env, seasonId, computed) {
   ).bind(seasonId).first();
   if (count > 0) return;
 
-  const inserts = computed.filter(c => c.winner).map(c => env.DB.prepare(`
+  // One row per winner; co-winners of a shared trophy carry the same runner-up.
+  const inserts = computed.flatMap(c => c.winners.map(w => env.DB.prepare(`
     INSERT OR IGNORE INTO season_awards
       (season_id, achievement_id, player_id, value, display, runner_up_player_id, runner_up_value, runner_up_display)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).bind(
-    seasonId, c.id, c.winner.playerId, c.winner.value ?? null, c.winner.display,
+    seasonId, c.id, w.playerId, w.value ?? null, w.display,
     c.runnerUp ? c.runnerUp.playerId : null,
     c.runnerUp ? c.runnerUp.value ?? null : null,
     c.runnerUp ? c.runnerUp.display : null,
-  ));
+  )));
   if (inserts.length) await env.DB.batch(inserts);
 }
 
@@ -5055,10 +5071,23 @@ async function handleAchievements(request, env, session) {
 
   let achievements;
   if (seasonActive) {
-    achievements = ACHIEVEMENTS.map(a => ({ id: a.id, title: a.title, emblem: emblemUrl(a.emblem), description: a.description, winner: null }));
+    achievements = ACHIEVEMENTS.map(a => ({ id: a.id, title: a.title, emblem: emblemUrl(a.emblem), description: a.description, winner: null, winners: [] }));
   } else {
     const { computed } = await computeAndMintSeason(env, seasonId);
-    achievements = ACHIEVEMENTS.map((a, i) => ({ id: a.id, title: a.title, emblem: emblemUrl(a.emblem), description: a.description, winner: computed[i].winner }));
+    // What was minted is what shows, same as the Trophy Case: seasons minted
+    // before ties were shared keep the one winner they recorded. Computed
+    // winners only fill in achievements that season never minted.
+    const { results: minted } = await env.DB.prepare(`
+      SELECT sa.achievement_id, sa.player_id AS playerId, p.name, sa.value, sa.display
+      FROM season_awards sa JOIN players p ON p.id = sa.player_id
+      WHERE sa.season_id = ? ORDER BY p.name
+    `).bind(seasonId).all();
+    achievements = ACHIEVEMENTS.map((a, i) => {
+      const locked = minted.filter(r => r.achievement_id === a.id).map(({ achievement_id, ...w }) => w);
+      const winners = locked.length ? locked : computed[i].winners;
+      // `winner` is for clients from before ties were shared.
+      return { id: a.id, title: a.title, emblem: emblemUrl(a.emblem), description: a.description, winner: winners[0] || null, winners };
+    });
   }
 
   return jsonResponse({
@@ -5135,7 +5164,8 @@ async function handleTrophyCase(request, env, session) {
     if (!mine.length) {
       const ru = [...all].reverse().find(r => r.runner_up_player_id === player.id);
       if (ru) {
-        runnerUp = { seasonLabel: ru.season_label, display: ru.runner_up_display, winnerName: ru.winner_name, winnerDisplay: ru.display };
+        const winnerName = joinNames(all.filter(r => r.season_id === ru.season_id).map(r => r.winner_name));
+        runnerUp = { seasonLabel: ru.season_label, display: ru.runner_up_display, winnerName, winnerDisplay: ru.display };
       }
     }
 
@@ -5149,7 +5179,12 @@ async function handleTrophyCase(request, env, session) {
       count: mine.length,
       latestSeasonLabel: latest ? latest.season_label : null,
       latestDisplay: latest ? latest.display : null,
-      history: mine.map(r => ({ seasonId: r.season_id, seasonLabel: r.season_label, display: r.display })),
+      history: mine.map(r => ({
+        seasonId: r.season_id,
+        seasonLabel: r.season_label,
+        display: r.display,
+        sharedWith: all.filter(o => o.season_id === r.season_id && o.player_id !== player.id).map(o => o.winner_name),
+      })),
       holders: new Set(all.map(r => r.player_id)).size,
       status,
       runnerUp,
@@ -5170,8 +5205,13 @@ async function handleTrophyCase(request, env, session) {
   }, 200, { "Cache-Control": "no-store" });
 }
 
-// Every minted season_awards row with its season label and winner name,
-// season-ascending. mintedSeasons is every season with any rows at all;
+// "A", "A and B", "A, B and C".
+function joinNames(names) {
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+// Every minted season_awards row (one per winner, so a shared trophy has
+// several) with its season label and winner name, season-ascending. mintedSeasons is every season with any rows at all;
 // rows is filtered to current achievements, so retired ids never reach the
 // Trophy Case, rarity counts or the leaderboard.
 async function loadMintedAwards(env) {
@@ -5181,7 +5221,7 @@ async function loadMintedAwards(env) {
     FROM season_awards sa
     JOIN seasons s ON s.id = sa.season_id
     JOIN players w ON w.id = sa.player_id
-    ORDER BY sa.season_id ASC
+    ORDER BY sa.season_id ASC, w.name ASC
   `).all();
   const seasonsById = new Map();
   for (const r of results) {
@@ -5291,7 +5331,7 @@ async function handleTrophyPinsWrite(request, env, session) {
 // a row it recomputes the winner from today's data; if that no longer
 // matches the stored winner (game data corrected since minting), the row
 // is reported as winner-mismatch and skipped rather than guessed at. The
-// runner-up always excludes the *stored* winner.
+// runner-up always excludes every *stored* winner of that trophy.
 async function handleRunnerUpBackfill(env, dryRun) {
   const { results } = await env.DB.prepare(
     "SELECT season_id, achievement_id, player_id, runner_up_player_id FROM season_awards ORDER BY season_id"
@@ -5314,16 +5354,15 @@ async function handleRunnerUpBackfill(env, dryRun) {
     if (!pending.length) continue;
 
     const achievementCtx = await gatherAchievementContext(env, seasonId);
-    const withoutByPlayer = new Map();
     for (const r of pending) {
       const a = ACHIEVEMENT_BY_ID.get(r.achievement_id);
+      const stored = seasonRows.filter(o => o.achievement_id === r.achievement_id).map(o => o.player_id);
       const recomputed = a.compute(achievementCtx);
-      if (!recomputed || recomputed.playerId !== r.player_id) {
+      if (!recomputed || !stored.includes(recomputed.playerId)) {
         report.push({ seasonId, achievementId: r.achievement_id, status: "winner-mismatch" });
         continue;
       }
-      if (!withoutByPlayer.has(r.player_id)) withoutByPlayer.set(r.player_id, ctxWithoutPlayer(achievementCtx, r.player_id));
-      const runnerUp = a.compute(withoutByPlayer.get(r.player_id));
+      const runnerUp = a.compute(stored.reduce(ctxWithoutPlayer, achievementCtx));
       if (!runnerUp) {
         report.push({ seasonId, achievementId: r.achievement_id, status: "no-runner-up" });
         continue;

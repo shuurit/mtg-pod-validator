@@ -216,7 +216,7 @@
         tr.style.cssText = `width:${w}px;--es:${es}px`;
         tr.innerHTML = `<div class="em-wrap"><div class="halo"></div><img src="${a.emblem}"><div class="shine" style="-webkit-mask-image:url(${a.emblem});mask-image:url(${a.emblem})"></div></div>` +
           (details ? `<div class="tt gold-text">${esc(a.title)}</div><div class="td">${esc(a.description)}</div><div class="tline"></div>
-            <div class="tw">${esc(a.winner)}</div><div class="ts">${esc(a.display)}</div><div class="tr">${so}</div>` : "");
+            <div class="tw"${a.winners.length > 2 ? ' style="font-size:32px"' : ""}>${esc(a.winner)}</div><div class="ts">${esc(a.display)}</div><div class="tr">${so}</div>` : "");
         return tr;
       }
       function shine(tr, t, dur = 1.0) {
@@ -410,7 +410,7 @@
 
       // ---------- 6. the hoard ----------
       const haul = {};
-      S.awards.forEach((a) => (haul[a.winner] = (haul[a.winner] || 0) + 1));
+      S.awards.forEach((a) => a.winners.forEach((w) => (haul[w] = (haul[w] || 0) + 1)));
       const hoard = Object.entries(haul).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
       t = scene(t, 7, (s, t0) => {
         s.append(el("div", "head phase-head", `<div class="eyebrow">The Hoard</div><h2 class="gold-text">Trophies Claimed</h2>`));
@@ -421,7 +421,7 @@
           s.appendChild(row);
           tl.from(row.querySelector(".hn"), { opacity: 0, x: -40, duration: 0.5 }, t0 + 0.5 + r * 0.15);
           const cups = row.querySelector(".cups");
-          S.awards.filter((a) => a.winner === name).forEach((a, i) => {
+          S.awards.filter((a) => a.winners.includes(name)).forEach((a, i) => {
             const c = el("img"); c.src = a.emblem; cups.appendChild(c);
             tl.from(c, { scale: 0, rotation: -30, opacity: 0, duration: 0.45, ease: "back.out(2.2)" }, t0 + 1.0 + r * 0.15 + i * 0.16);
           });

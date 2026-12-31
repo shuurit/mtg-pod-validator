@@ -3384,6 +3384,8 @@ button.deck-plate-open:active { transform: none; }
 }
 
 .ceremony-winner {
+  align-items: center; /* baseline would left-align the value once shared names wrap */
+  text-align: center;
   flex-direction: column;
   gap: 2px;
 }

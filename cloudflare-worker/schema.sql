@@ -326,8 +326,8 @@ CREATE TABLE achievement_comments (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
--- One row per (season, achievement) once that season's winner is frozen
--- permanently -- see mintSeasonAwardsIfNeeded in relay.js. achievement_id
+-- One row per winner of each (season, achievement) once that season is frozen
+-- permanently (a tie is shared, so one trophy can have several rows) -- see mintSeasonAwardsIfNeeded in relay.js. achievement_id
 -- matches ACHIEVEMENTS[].id in relay.js, same "no FK, it's not a table of
 -- its own" convention as achievement_votes.achievement_id above. The winner
 -- columns are never updated or deleted once written -- a season's trophy
@@ -344,14 +344,14 @@ CREATE TABLE season_awards (
   value REAL,               -- winner.value at mint time, may be null
   display TEXT NOT NULL,    -- winner.display, frozen verbatim forever
   minted_at TEXT NOT NULL DEFAULT (datetime('now')),
-  -- The best result by anyone other than the winner, computed from the same
+  -- The best result by anyone other than the winner(s), computed from the same
   -- season data at mint time (see computeSeasonAchievements in relay.js).
   -- Drives the Trophy Case's "So close" box. All three NULL when nobody
   -- else qualified.
   runner_up_player_id INTEGER REFERENCES players(id),
   runner_up_value REAL,
   runner_up_display TEXT,
-  PRIMARY KEY (season_id, achievement_id)
+  PRIMARY KEY (season_id, achievement_id, player_id)
 );
 CREATE INDEX idx_season_awards_player ON season_awards(player_id);
 CREATE INDEX idx_season_awards_runner_up ON season_awards(runner_up_player_id);

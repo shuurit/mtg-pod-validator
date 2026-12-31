@@ -39,11 +39,27 @@ for (const m of block.matchAll(/id: "([^"]+)",\s*category: "([^"]+)",\s*title: "
   defs[m[1]] = { category: m[2], title: m[3], description: m[4] };
 }
 
-const awards = q(`
+const awardRows = q(`
   SELECT a.achievement_id id, p.name winner, a.display, rp.name runnerUp, a.runner_up_display runnerUpDisplay
   FROM season_awards a JOIN players p ON p.id = a.player_id
   LEFT JOIN players rp ON rp.id = a.runner_up_player_id
-  WHERE a.season_id = ${sid}`).map((a) => ({ ...a, ...defs[a.id] }));
+  WHERE a.season_id = ${sid} ORDER BY a.rowid`).map((a) => ({ ...a, ...defs[a.id] }));
+
+// A tied trophy is shared: season_awards has a row per winner, the video one
+// trophy naming all of them (`winner`), each counted in the Hoard (`winners`).
+const awards = [];
+for (const { winner, display, ...a } of awardRows) {
+  let t = awards.find((x) => x.id === a.id);
+  if (!t) awards.push((t = { ...a, winners: [], displays: [] }));
+  t.winners.push(winner);
+  if (!t.displays.includes(display)) t.displays.push(display);
+}
+for (const t of awards) {
+  t.winners.sort();
+  t.winner = t.winners.length < 2 ? t.winners[0] : t.winners.slice(0, -1).join(", ") + " & " + t.winners.at(-1);
+  t.display = t.displays.join(" / ");
+  delete t.displays;
+}
 
 const decks = q(`
   SELECT d.name deck, p.name player, d.color_identity ci, d.commander_art_url art,
@@ -63,6 +79,29 @@ const players = q(`
   SELECT p.name, count(*) games, sum(r.result) wins, sum(r.knockouts) kos, sum(r.pop_off) popoffs
   FROM game_results r JOIN games g ON g.id = r.game_id JOIN players p ON p.id = r.player_id
   WHERE g.season_id = ${sid} GROUP BY p.id ORDER BY wins DESC, kos DESC`);
+
+// Decks whose commander never synced from playgroup.gg have no art or colors
+// in D1, which left a blank tile. Look those up on Scryfall by deck name;
+// partner decks are named "A/B", so use A's art and both cards' colors.
+const scryfallHeaders = { "User-Agent": "mtg-pod-validator-season-video/1.0", Accept: "application/json" };
+async function scryfallCard(name) {
+  const res = await fetch("https://api.scryfall.com/cards/named?exact=" + encodeURIComponent(name), { headers: scryfallHeaders });
+  await new Promise((r) => setTimeout(r, 100));
+  return res.ok ? res.json() : null;
+}
+const lookedUp = {};
+for (const d of [...decks, ...games].filter((d) => !d.art)) {
+  if (!(d.deck in lookedUp)) {
+    const name = d.deck.replace(/\s*\([^)]*\)$/, ""); // "Eshki, Temur's Roar (Manny's)"
+    const whole = await scryfallCard(name);
+    const cards = whole ? [whole] : (await Promise.all(name.split("/").map((n) => n.trim()).filter(Boolean).map(scryfallCard))).filter(Boolean);
+    const art = cards.map((c) => (c.image_uris ?? c.card_faces?.[0]?.image_uris)?.art_crop).find(Boolean) ?? null;
+    if (!art) console.warn("no art found for", d.deck);
+    lookedUp[d.deck] = { art, ci: [..."WUBRG"].filter((k) => cards.some((c) => c.color_identity.includes(k))).join("") };
+  }
+  d.art = lookedUp[d.deck].art;
+  d.ci ||= lookedUp[d.deck].ci;
+}
 
 // Download each distinct art URL once.
 const artDir = path.join(here, "assets", "art");

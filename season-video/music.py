@@ -33,7 +33,8 @@ for n in counts:
 HOARD = t
 haul = {}
 for a in data["awards"]:
-    haul[a["winner"]] = haul.get(a["winner"], 0) + 1
+    for w in a["winners"]:
+        haul[w] = haul.get(w, 0) + 1
 hoard_hits = [HOARD + 1.0 + r * 0.15 + i * 0.16 for r, n in enumerate(sorted(haul.values(), reverse=True)) for i in range(n)]
 POD = HOARD + 7
 CHAMP = POD + 8.0 + 0.5
