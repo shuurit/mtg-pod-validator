@@ -5945,7 +5945,7 @@ async function closeSeason() {
       showAuthStatusHint("Sign in with Discord to do this.");
       return;
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
     await loadAchievements(); // immediately reflects the now-closed state
   } catch (err) {
     if (statusEl) {
