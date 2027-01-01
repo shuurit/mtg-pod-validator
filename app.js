@@ -9602,8 +9602,14 @@ function computeRosterDiff(data) {
       continue;
     }
 
+    // Tracked but not in `players`: switched off by the admin (or /players
+    // hasn't landed yet). Their decks are already in D1, just not sent here,
+    // so comparing against nothing would offer every one of them as new and
+    // importing them would make duplicates. Switched back on, they're
+    // compared like anyone else's.
     const player = players.find(p => p.name === member.mapped_player);
-    const existingDecks = player ? player.decks : [];
+    if (!player) continue;
+    const existingDecks = player.decks;
     const existingById = new Map(existingDecks.filter(d => d.playgroupId).map(d => [String(d.playgroupId), d]));
     const existingNames = new Set(existingDecks.map(d => normalizeCommanderName(d.name)));
 
