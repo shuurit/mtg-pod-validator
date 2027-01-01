@@ -1,5 +1,5 @@
-// computeRosterDiff (app.js): which playgroup.gg decks and members are
-// offered as new. Pulled out of app.js by source.
+// computeRosterDiff (app.js): which playgroup.gg decks are offered as
+// new. Pulled out of app.js by source.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -12,7 +12,7 @@ const SOURCE = APP.slice(start, APP.indexOf("\n}\n", start) + 2);
 
 function diff(players) {
   const ctx = {
-    players, rosterUpdateOptimisticallyTrackedUsernames: new Set(),
+    players,
     normalizeCommanderName: n => n.toLowerCase(),
   };
   vm.createContext(ctx);
@@ -35,10 +35,8 @@ const ana = { name: "Ana", decks: [{ name: "Atraxa", playgroupId: "10" }] };
 const ben = { name: "Ben", decks: [{ name: "Edgar", playgroupId: "20" }] };
 const summary = d => d.newDecksForExisting.map(g => [g.player, g.decks.map(x => x.commander_name)]);
 
-test("a switched-off player's decks are never offered as new", () => {
-  const d = diff([ana]);
-  assert.deepEqual(summary(d), [["Ana", ["Krenko"]]]);
-  assert.deepEqual(d.newPlayers.map(p => p.username), ["newbie"]);
+test("only active players are offered decks: not a switched-off one, nor a member the app doesn't have", () => {
+  assert.deepEqual(summary(diff([ana])), [["Ana", ["Krenko"]]]);
 });
 
 test("switched back on, only the decks the app doesn't have are offered", () => {

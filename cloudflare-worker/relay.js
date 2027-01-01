@@ -5903,7 +5903,7 @@ async function handlePlayerActiveWrite(request, env, session) {
 }
 
 // Adds a playgroup.gg member as an active player, with no decks yet --
-// those come in through New Players/Decks like any tracked player's.
+// those come in through New Decks like any tracked player's.
 // Membership and the name are read from playgroup.gg here, never taken from
 // the request. Someone who got a player row in the meantime (imported from
 // another phone, say) is just switched on.

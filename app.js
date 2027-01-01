@@ -676,9 +676,9 @@ function renderTonight() {
   list.appendChild(buildTonightCountItem(tonightCounts.newDecks, {
     one: "new deck needs a bracket",
     many: "new decks need a bracket",
-    done: "No new players or decks",
-    loading: "Checking for new players and decks…",
-    error: "Couldn't check for new players or decks — tap to retry",
+    done: "No new decks",
+    loading: "Checking for new decks…",
+    error: "Couldn't check for new decks — tap to retry",
     tab: "update-app",
   }));
 
@@ -1118,6 +1118,9 @@ async function syncFromD1() {
     // Nothing else re-renders that tab once `players` catches up, so it
     // has to happen here too, not just in loadRosterDiff().
     if (!isEditingRosterUpdateForm()) renderUpdateAppTab();
+    // Same reason: decks that only now count as new (players just landed, or
+    // one was just switched on) haven't had their build hints asked for.
+    if (rosterDiffData) requestRosterBuildHints(computeRosterDiff(rosterDiffData));
   } catch (err) {
     if (statusEl) {
       statusEl.textContent = `Using locally saved data — couldn't load live data (${err.message}).`;
@@ -2957,7 +2960,7 @@ function findPlaygroupDeck(playerName, deck) {
 // onto the Set Up Pod mat), so the whole collection reads at a glance. A
 // box opens its player, whose full deck plates (bracket edit, combo watch)
 // take the shelf's place. New arrivals from playgroup.gg wait at the top
-// as sealed boxes until someone unboxes them in New Players/Decks.
+// as sealed boxes until someone unboxes them in New Decks.
 
 
 function loadVaultShelfSort() {
@@ -3143,17 +3146,15 @@ async function pumpVaultArt() {
 }
 
 // Sealed boxes for what playgroup.gg has that the app doesn't yet: one per
-// new player (with how many decks are inside) and one per new deck for a
-// tracked player. All of them lead to New Players/Decks, where they're
-// unboxed. Shows the first four; the rest are counted.
+// new deck for an active player. All of them lead to New Decks, where
+// they're unboxed. Shows the first four; the rest are counted.
 function renderVaultArrivals() {
   const host = document.getElementById("vault-arrivals");
   if (!host) return;
   host.innerHTML = "";
   if (!rosterDiffData) return;
-  const { newPlayers, newDecksForExisting } = computeRosterDiff(rosterDiffData);
+  const { newDecksForExisting } = computeRosterDiff(rosterDiffData);
   const arrivals = [
-    ...newPlayers.map(p => ({ kind: "New player", title: p.suggestedDisplayName, sub: `${p.decks.length} ${p.decks.length === 1 ? "deck" : "decks"} inside` })),
     ...newDecksForExisting.flatMap(g => g.decks.map(() => ({ kind: "New deck", title: `For ${g.player}`, sub: "Tap to unbox" }))),
   ];
   if (!arrivals.length) return;
@@ -3169,9 +3170,9 @@ function renderVaultArrivals() {
     const box = document.createElement("button");
     box.type = "button";
     box.className = "vault-sealed";
-    box.setAttribute("aria-label", `${a.kind}: ${a.title}. ${a.sub}. Open New Players/Decks.`);
+    box.setAttribute("aria-label", `${a.kind}: ${a.title}. ${a.sub}. Open New Decks.`);
     const kind = document.createElement("span");
-    kind.className = a.kind === "New player" ? "vault-sealed-kind is-player" : "vault-sealed-kind";
+    kind.className = "vault-sealed-kind";
     kind.textContent = a.kind;
     const title = document.createElement("span");
     title.className = "vault-sealed-title";
@@ -7042,7 +7043,7 @@ function initCompactBar() {
 
 // ---------- edge swipe back ----------
 // Installed to the home screen, iOS gives a web app no back gesture at all;
-// the only way out of Games to Update, New Players/Decks or Proposals was
+// the only way out of Games to Update, New Decks or Proposals was
 // the small back link at the top. A swipe in from the left edge now does
 // it: a back arrow follows the thumb out of the edge (rubber-banding past
 // its reach), fills in and ticks once letting go will go back, and the
@@ -9425,8 +9426,7 @@ function calculateGameToUpdate(pgGame, box, resultsEl) {
 // to rebuild every row from scratch each time, silently reverting whatever
 // the user had already unchecked or typed. Keyed by playgroup deck ID
 // (globally unique across the whole roster, not just per player) for deck
-// rows, by playgroup.gg username for a new player's display name. These
-// are the actual source of truth for what gets submitted -- rendering just
+// rows. These are the actual source of truth for what gets submitted -- rendering just
 // reflects them, it never invents the checked/power values on its own.
 const rosterUpdateDeckState = new Map(); // deckId (string) -> { checked, bracket }
 
@@ -9497,7 +9497,6 @@ function applyRosterBuildHint(deckId) {
   rosterUpdateDeckState.set(key, { ...state, bracket: String(hint.bracket), potentialBracket4: !!notes.b4, fromBuild: true, hintApplied: true });
 }
 
-const rosterUpdateNameState = new Map(); // username -> displayName
 let rosterUpdateSelectedGroupKey = null; // which player's group the dropdown is showing, preserved across renders too
 let rosterUpdateSubmitConfirmation = null; // message to show once, right after a successful submit -- see renderRosterUpdateConfirmationBanner
 
@@ -9521,12 +9520,6 @@ function ensureRosterUpdateDeckStateDefault(deck) {
     // is a deliberate choice, not a suggestion, and shouldn't default to
     // one; see the submit handler in renderRosterUpdateSubmit.
     rosterUpdateDeckState.set(key, { checked: false, bracket: "", potentialBracket4: false });
-  }
-}
-
-function ensureRosterUpdateNameStateDefault(newPlayer) {
-  if (!rosterUpdateNameState.has(newPlayer.username)) {
-    rosterUpdateNameState.set(newPlayer.username, newPlayer.suggestedDisplayName);
   }
 }
 
@@ -9575,32 +9568,17 @@ async function loadRosterDiff() {
 // ID first; for a deck with no ID on file (added without one), falls back
 // to the same name normalization findDefaultStrength uses, so a missing
 // ID is never a hard requirement for correctness.
-// Usernames submitted as a brand-new player this session. computeRosterDiff
-// below has no way to know a submitted new player isn't "new" anymore
-// other than this: member.tracked (and mapped_player) come straight from
-// rosterDiffData, which is read fresh from D1 on every request (see
-// relay.js's getUserIdToPlayerMap) -- correct almost immediately after
-// POST /roster's write completes, but "almost immediately" still leaves
-// a brief window, between that write finishing and refreshEverything's
-// own subsequent GET /roster-diff landing, where a stale response could
-// otherwise flash the just-added player back to "pending." Any of their
-// decks left unsubmitted stay hidden until a real refresh actually shows
-// them as new -- an acceptable, seconds-long gap, not an unbounded one.
-const rosterUpdateOptimisticallyTrackedUsernames = new Set();
-
+// Only active players are offered decks. A playgroup.gg member the app
+// doesn't have yet waits, off, in the admin's Active players list
+// (renderActivePlayersAdmin); once switched on, their decks show up here
+// like anyone else's.
 function computeRosterDiff(data) {
-  const newPlayers = [];
   const newDecksForExisting = [];
 
   for (const member of data.members) {
-    if (rosterUpdateOptimisticallyTrackedUsernames.has(member.username)) continue;
+    if (!member.tracked) continue;
     const allDecks = (data.decks_by_username[member.username] || []).filter(d => !d.archived);
     if (allDecks.length === 0) continue;
-
-    if (!member.tracked) {
-      newPlayers.push({ username: member.username, userId: member.user_id, suggestedDisplayName: member.username, decks: allDecks });
-      continue;
-    }
 
     // Tracked but not in `players`: switched off by the admin (or /players
     // hasn't landed yet). Their decks are already in D1, just not sent here,
@@ -9638,7 +9616,7 @@ function computeRosterDiff(data) {
     }
   }
 
-  return { newPlayers, newDecksForExisting };
+  return { newDecksForExisting };
 }
 
 // A deck row's three cells for the buildTable-based uta-deck-table below --
@@ -9827,9 +9805,9 @@ function syncRosterHintNotes(card, deckId) {
 const BRACKET_NAMES = ["Exhibition", "Core", "Upgraded", "Optimized", "cEDH"];
 
 // Wires up live state-capture on a just-rendered group's inputs, so every
-// keystroke/click is saved to rosterUpdateDeckState/rosterUpdateNameState
+// keystroke/click is saved to rosterUpdateDeckState
 // immediately -- by the time any re-render (or the final submit) happens,
-// the maps already hold whatever the user last set, whether or not that
+// the map already holds whatever the user last set, whether or not that
 // group is even the one currently visible in the dropdown.
 function wireRosterUpdateGroupInputs(container) {
   container.querySelectorAll(".uta-deck-check").forEach(el => {
@@ -9873,12 +9851,6 @@ function wireRosterUpdateGroupInputs(container) {
       syncRosterHintNotes(el.closest(".uta-deck-card"), el.dataset.deckId);
     });
   });
-  const nameInput = container.querySelector(".uta-display-name");
-  if (nameInput) {
-    nameInput.addEventListener("input", () => {
-      rosterUpdateNameState.set(nameInput.dataset.username, nameInput.value);
-    });
-  }
 }
 
 function renderRosterUpdateGroup(group) {
@@ -9888,59 +9860,24 @@ function renderRosterUpdateGroup(group) {
   const header = document.createElement("div");
   header.className = "uta-group-header";
 
-  if (group.kind === "new") {
-    // Built via createElement, not an innerHTML template with p.username
-    // interpolated into a value="..." attribute -- a username containing a
-    // `"` would otherwise break out of that attribute entirely, not just
-    // read oddly as text.
-    const p = group.data;
-    const title = document.createElement("div");
-    title.className = "uta-group-title";
-    const badge = document.createElement("span");
-    badge.className = "uta-new-badge";
-    badge.textContent = "New player";
-    title.appendChild(badge);
-    const code = document.createElement("code");
-    code.textContent = p.username;
-    title.appendChild(code);
-    header.appendChild(title);
+  const g = group.data;
+  const title = document.createElement("div");
+  title.className = "uta-group-title";
+  const name = document.createElement("span");
+  name.className = "player-name-display";
+  name.textContent = g.player;
+  title.appendChild(name);
+  const meta = document.createElement("span");
+  meta.className = "hint";
+  meta.textContent = `${g.decks.length} new deck${g.decks.length === 1 ? "" : "s"}`;
+  title.appendChild(meta);
+  header.appendChild(title);
+  box.appendChild(header);
 
-    const label = document.createElement("label");
-    label.className = "uta-group-name-field";
-    label.appendChild(document.createTextNode("Display name"));
-    const nameInput = document.createElement("input");
-    nameInput.type = "text";
-    nameInput.className = "uta-display-name";
-    nameInput.dataset.username = p.username;
-    nameInput.value = rosterUpdateNameState.get(p.username);
-    label.appendChild(nameInput);
-    header.appendChild(label);
-    box.appendChild(header);
-
-    const cardList = document.createElement("div");
-    cardList.className = "uta-deck-card-list";
-    p.decks.map(buildUtaDeckCard).forEach(c => cardList.appendChild(c));
-    box.appendChild(cardList);
-  } else {
-    const g = group.data;
-    const title = document.createElement("div");
-    title.className = "uta-group-title";
-    const name = document.createElement("span");
-    name.className = "player-name-display";
-    name.textContent = g.player;
-    title.appendChild(name);
-    const meta = document.createElement("span");
-    meta.className = "hint";
-    meta.textContent = `${g.decks.length} new deck${g.decks.length === 1 ? "" : "s"}`;
-    title.appendChild(meta);
-    header.appendChild(title);
-    box.appendChild(header);
-
-    const cardList = document.createElement("div");
-    cardList.className = "uta-deck-card-list";
-    g.decks.map(buildUtaDeckCard).forEach(c => cardList.appendChild(c));
-    box.appendChild(cardList);
-  }
+  const cardList = document.createElement("div");
+  cardList.className = "uta-deck-card-list";
+  g.decks.map(buildUtaDeckCard).forEach(c => cardList.appendChild(c));
+  box.appendChild(cardList);
 
   wireRosterUpdateGroupInputs(box);
   return box;
@@ -9982,15 +9919,13 @@ function setAllRosterUpdateChecked(group, checked) {
   renderUpdateAppTab();
 }
 
-// A count of pending decks (new players' decks + existing players' new
-// decks) on the "Update the App" tab button itself, so there's something
+// A count of pending decks on the "Update the App" tab button itself, so there's something
 // pending is visible without opening the tab or checking manually. Hidden
 // entirely at 0 -- absence of a badge means "nothing to review," not "not
 // loaded yet" (loadRosterDiff only calls renderUpdateAppTab, which is the
 // only caller of this, once rosterDiffData has actually loaded).
-function updateRosterUpdateTabBadge(newPlayers, newDecksForExisting) {
-  const count = newPlayers.reduce((n, p) => n + p.decks.length, 0) +
-    newDecksForExisting.reduce((n, g) => n + g.decks.length, 0);
+function updateRosterUpdateTabBadge(newDecksForExisting) {
+  const count = newDecksForExisting.reduce((n, g) => n + g.decks.length, 0);
   tonightCounts.newDecks = count;
   updateTonightTabBadge();
   renderTonight();
@@ -10020,16 +9955,16 @@ function renderUpdateAppTab() {
     return;
   }
 
-  const { newPlayers, newDecksForExisting } = computeRosterDiff(rosterDiffData);
-  updateRosterUpdateTabBadge(newPlayers, newDecksForExisting);
+  const { newDecksForExisting } = computeRosterDiff(rosterDiffData);
+  updateRosterUpdateTabBadge(newDecksForExisting);
   const newDeckCount = newDecksForExisting.reduce((n, g) => n + g.decks.length, 0);
   const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-  statusEl.textContent = `Found ${plural(newPlayers.length, "new player")} and ${plural(newDeckCount, "new deck")} for existing players. Checked ${new Date(rosterDiffData.generated_at).toLocaleTimeString()}.`;
+  statusEl.textContent = `Found ${plural(newDeckCount, "new deck")} for active players. Checked ${new Date(rosterDiffData.generated_at).toLocaleTimeString()}.`;
 
   listEl.innerHTML = "";
   renderRosterUpdateConfirmationBanner(listEl);
 
-  if (newPlayers.length === 0 && newDecksForExisting.length === 0) {
+  if (newDecksForExisting.length === 0) {
     const nothingNewEl = document.createElement("p");
     nothingNewEl.className = "hint";
     nothingNewEl.textContent = "Bench is fully synced. Nothing left to draft.";
@@ -10038,15 +9973,10 @@ function renderUpdateAppTab() {
     return;
   }
 
-  newPlayers.forEach(p => {
-    ensureRosterUpdateNameStateDefault(p);
-    p.decks.forEach(ensureRosterUpdateDeckStateDefault);
-  });
   newDecksForExisting.forEach(g => g.decks.forEach(ensureRosterUpdateDeckStateDefault));
 
   const groups = [
-    ...newPlayers.map(p => ({ key: `new:${p.username}`, kind: "new", label: `New player: ${p.username} (${p.decks.length})`, data: p })),
-    ...newDecksForExisting.map(g => ({ key: `existing:${g.player}`, kind: "existing", label: `${g.player} (${g.decks.length} new deck${g.decks.length === 1 ? "" : "s"})`, data: g })),
+    ...newDecksForExisting.map(g => ({ key: `existing:${g.player}`, label: `${g.player} (${g.decks.length} new deck${g.decks.length === 1 ? "" : "s"})`, data: g })),
   ];
 
   // A typical night turns up one or two of these. Hiding all but one behind
@@ -10061,7 +9991,7 @@ function renderUpdateAppTab() {
       if (group.data.decks.length > 1) box.querySelector(".uta-group-header")?.appendChild(buildUtaSelectButtons(group));
       listEl.appendChild(box);
     }
-    renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting);
+    renderRosterUpdateSubmit(formAreaEl, newDecksForExisting);
     return;
   }
 
@@ -10098,7 +10028,7 @@ function renderUpdateAppTab() {
 
   listEl.appendChild(renderRosterUpdateGroup(activeGroup));
 
-  renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting);
+  renderRosterUpdateSubmit(formAreaEl, newDecksForExisting);
 }
 
 // A count of what's actually about to be submitted, across every pending
@@ -10108,18 +10038,9 @@ function renderUpdateAppTab() {
 // stray-checked deck from a group you never looked at before hitting
 // submit. Kept live via the checkbox change listener in
 // wireRosterUpdateGroupInputs, not just re-render.
-function describeRosterUpdateSelection(newPlayers, newDecksForExisting) {
+function describeRosterUpdateSelection(newDecksForExisting) {
   let deckCount = 0;
   const playerLabels = new Set();
-  newPlayers.forEach(p => {
-    p.decks.forEach(d => {
-      const s = rosterUpdateDeckState.get(String(d.id));
-      if (s && s.checked) {
-        deckCount++;
-        playerLabels.add(`${p.username} (new)`);
-      }
-    });
-  });
   newDecksForExisting.forEach(g => {
     g.decks.forEach(d => {
       const s = rosterUpdateDeckState.get(String(d.id));
@@ -10136,15 +10057,15 @@ function describeRosterUpdateSelection(newPlayers, newDecksForExisting) {
 function refreshRosterUpdateSubmitSummary() {
   const summaryEl = document.getElementById("uta-submit-summary");
   if (!summaryEl || !rosterDiffData) return;
-  const { newPlayers, newDecksForExisting } = computeRosterDiff(rosterDiffData);
-  summaryEl.textContent = describeRosterUpdateSelection(newPlayers, newDecksForExisting);
+  const { newDecksForExisting } = computeRosterDiff(rosterDiffData);
+  summaryEl.textContent = describeRosterUpdateSelection(newDecksForExisting);
 }
 
-function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
+function renderRosterUpdateSubmit(formAreaEl, newDecksForExisting) {
   const summaryEl = document.createElement("p");
   summaryEl.id = "uta-submit-summary";
   summaryEl.className = "hint";
-  summaryEl.textContent = describeRosterUpdateSelection(newPlayers, newDecksForExisting);
+  summaryEl.textContent = describeRosterUpdateSelection(newDecksForExisting);
   formAreaEl.appendChild(summaryEl);
 
   const submitBtn = document.createElement("button");
@@ -10153,65 +10074,44 @@ function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
   statusEl.className = "uta-submit-status";
 
   if (!ROSTER_UPDATE_RELAY_URL) {
-    submitBtn.textContent = "Add Player/Decks (not configured)";
+    submitBtn.textContent = "Add Decks (not configured)";
     submitBtn.disabled = true;
   } else {
-    submitBtn.textContent = "Add Player/Decks";
+    submitBtn.textContent = "Add Decks";
     submitBtn.addEventListener("click", async () => {
       submitBtn.disabled = true;
       submitBtn.textContent = "Submitting...";
       statusEl.textContent = "";
 
-      // Reads from rosterUpdateDeckState/rosterUpdateNameState, not the DOM
+      // Reads from rosterUpdateDeckState, not the DOM
       // -- the dropdown only renders one group at a time, so a checked deck
       // in a group that isn't currently visible would never be found by a
-      // DOM query. The state maps are kept live via wireRosterUpdateGroupInputs
-      // regardless of which group is on screen, so they're the only
+      // DOM query. The state map is kept live via wireRosterUpdateGroupInputs
+      // regardless of which group is on screen, so it's the only
       // complete source of "what's actually checked right now."
+      // newPlayers is always empty -- the relay still expects the field.
       const payload = { newPlayers: [], newDecksForExisting: [] };
       const submittedDeckIds = [];
-      const submittedUsernames = [];
-
-      newPlayers.forEach(p => {
-        const displayName = (rosterUpdateNameState.get(p.username) || "").trim();
-        const decks = [];
-        p.decks.forEach(d => {
-          const state = rosterUpdateDeckState.get(String(d.id));
-          if (!state || !state.checked) return;
-          // The bracket itself is the baseline (e.g. Bracket 3 -> 3.0) --
-          // same reset-to-the-floor rule as everywhere else a deck's
-          // bracket is set, applied here since a brand-new deck has no
-          // game history to earn a fraction from yet. Sent as `power` to
-          // match handleRosterWrite's existing baseline_power column --
-          // no relay.js change needed, an integer is just as valid a
-          // number there as the decimal it replaces.
-          const bracket = parseInt(state.bracket, 10);
-          if (!Number.isInteger(bracket) || bracket < 1 || bracket > 5) return;
-          // The flag only means anything on a Bracket 3 deck -- never sent
-          // for any other bracket, whatever the button state says.
-          decks.push({ name: d.commander_name, power: bracket, playgroupDeckId: d.id, playgroupDeckName: d.name, potentialBracket4: bracket === 3 && !!state.potentialBracket4, colorIdentity: d.color_identity ?? null });
-          submittedDeckIds.push(String(d.id));
-        });
-        if (displayName && decks.length > 0) {
-          payload.newPlayers.push({ username: p.username, userId: p.userId, displayName, decks });
-          submittedUsernames.push(p.username);
-        }
-      });
 
       newDecksForExisting.forEach(g => {
         g.decks.forEach(d => {
           const state = rosterUpdateDeckState.get(String(d.id));
           if (!state || !state.checked) return;
+          // The bracket itself is the baseline (e.g. Bracket 3 -> 3.0) --
+          // same reset-to-the-floor rule as everywhere else a deck's
+          // bracket is set, since a brand-new deck has no game history to
+          // earn a fraction from yet.
           const bracket = parseInt(state.bracket, 10);
           if (!Number.isInteger(bracket) || bracket < 1 || bracket > 5) return;
+          // The potential Bracket 4 flag only means anything at Bracket 3.
           payload.newDecksForExisting.push({ player: g.player, name: d.commander_name, power: bracket, playgroupDeckId: d.id, playgroupDeckName: d.name, potentialBracket4: bracket === 3 && !!state.potentialBracket4, colorIdentity: d.color_identity ?? null });
           submittedDeckIds.push(String(d.id));
         });
       });
 
-      if (payload.newPlayers.length === 0 && payload.newDecksForExisting.length === 0) {
+      if (payload.newDecksForExisting.length === 0) {
         submitBtn.disabled = false;
-        submitBtn.textContent = "Add Player/Decks";
+        submitBtn.textContent = "Add Decks";
         statusEl.textContent = "Nothing selected (or missing a bracket) — check the boxes and pick a bracket above.";
         return;
       }
@@ -10226,10 +10126,6 @@ function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
         if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
 
         submittedDeckIds.forEach(id => rosterUpdateDeckState.delete(id));
-        submittedUsernames.forEach(u => {
-          rosterUpdateNameState.delete(u);
-          rosterUpdateOptimisticallyTrackedUsernames.add(u);
-        });
 
         // Names the submit actually covered, so the banner stays specific
         // even after the group it came from disappears from the list below.
@@ -10238,7 +10134,6 @@ function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
           return acc;
         }, {});
         const submittedLabels = [
-          ...payload.newPlayers.map(p => `${p.displayName} (${p.decks.length} deck${p.decks.length === 1 ? "" : "s"})`),
           ...Object.entries(deckCountsByExistingPlayer).map(([player, n]) => `${player} (${n} deck${n === 1 ? "" : "s"})`),
         ];
         // Set before refreshing, not after -- renderUpdateAppTab (called
@@ -10265,7 +10160,7 @@ function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
       } catch (err) {
         submitBtn.disabled = false;
         submitBtn.classList.remove("is-done");
-        submitBtn.textContent = "Add Player/Decks";
+        submitBtn.textContent = "Add Decks";
         statusEl.textContent = `Submission failed: ${err.message}`;
       }
     });
@@ -10285,7 +10180,7 @@ function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
 // in relay.js) -- until then they're in no list, vote or game.
 function untrackedPlaygroupMembers() {
   if (!rosterDiffData) return [];
-  return rosterDiffData.members.filter(m => !m.tracked && !rosterUpdateOptimisticallyTrackedUsernames.has(m.username));
+  return rosterDiffData.members.filter(m => !m.tracked);
 }
 
 function renderActivePlayersAdmin() {
@@ -10301,7 +10196,7 @@ function renderActivePlayersAdmin() {
   host.appendChild(heading);
   const hint = document.createElement("p");
   hint.className = "hint";
-  hint.textContent = "Only you see this. A player switched off disappears from the app; their games still count. Anyone who joins the pod on playgroup.gg shows up here, off until you switch them on.";
+  hint.textContent = "Only you see this. A player switched off disappears from the app; their games still count. Anyone who joins the pod on playgroup.gg shows up here, off until you switch them on; then their decks can be added.";
   host.appendChild(hint);
 
   // `players`, not podPlayers: podPlayers is filtered by
@@ -10375,7 +10270,7 @@ async function setPlayerActive(row, active, sw, stateEl) {
     if (row.member) {
       // Now a player: say so in the roster and known-players data already
       // loaded, rather than wait for the next poll of playgroup.gg. Their
-      // decks then move from "New player" to new decks for a tracked one.
+      // decks then show up under New Decks.
       const member = rosterDiffData.members.find(m => m.user_id === row.member.user_id);
       if (member) Object.assign(member, { tracked: true, mapped_player: body.name });
       knownPlaygroupPlayers.add(body.name);

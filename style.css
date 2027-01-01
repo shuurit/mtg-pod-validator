@@ -3965,31 +3965,6 @@ input.gtu-in-prefilled {
   font-size: 0.82rem;
 }
 
-/* Pill treatment, same accent-soft/accent pairing already used elsewhere
-   for "worth noticing" (see input.gtu-in-prefilled) -- a brand-new player
-   is exactly that. */
-.uta-new-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 0.72rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-}
-
-.uta-group-name-field {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-  font-size: 0.85rem;
-  color: var(--muted);
-}
-
 /* ---------- phone / tablet ---------- */
 @media (max-width: 640px) {
   .wrap {
@@ -4426,7 +4401,7 @@ input.gtu-in-prefilled {
 .tonight-live-note[hidden] { display: none; }
 
 /* Route back to Tonight from the two panels that are no longer in either
-   nav bar (Games to Update, New Players/Decks) -- without this they'd be
+   nav bar (Games to Update, New Decks) -- without this they'd be
    reachable but not leavable. */
 .back-link {
   display: inline-flex;
@@ -4480,7 +4455,7 @@ input.gtu-in-prefilled {
   justify-content: center;
 }
 /* The inline-flex above otherwise beats the hidden attribute -- New
-   Players/Decks hides the potential-Bracket-4 flame unless Bracket 3 is
+   Decks hides the potential-Bracket-4 flame unless Bracket 3 is
    picked (see buildUtaDeckCard), and without this it stayed
    visible and settable on every bracket. */
 .deck-edit-btn[hidden] { display: none; }
@@ -7443,7 +7418,6 @@ button.vault-sealed::after {
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
-.vault-sealed-kind.is-player { background: #efe6d2; }
 .vault-sealed-title {
   max-width: 100%;
   font-family: var(--font-display);
@@ -7578,7 +7552,7 @@ button.vault-box {
   .deck-plate.is-found { animation: none; outline: 2px solid var(--accent); }
 }
 
-/* ---------- Unboxing (New Players/Decks) ----------
+/* ---------- Unboxing (New Decks) ----------
    A pending deck is a sealed box until opened: the lid (.uta-lid) covers
    the card while its checkbox is clear, and opening it ticks the box.
    The card underneath keeps its size so nothing jumps when it opens. */
