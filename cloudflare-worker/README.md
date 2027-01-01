@@ -215,6 +215,9 @@ works without one.
   game submission itself.
 - `POST /roster` — adds a new player (with their starting decks) and/or
   new decks for existing players, in one combined write.
+- `POST /players/active` — admin only. `{playerId, active}` hides or brings
+  back a player; `{playgroupUserId, active: true}` adds a playgroup.gg member
+  the app doesn't have yet as an active player with no decks.
 - `GET /table[?v=<version>]` — the one shared Set Up Pod table, masked for
   whoever's asking: a seat's deck is only included for that seat's own
   player, whoever picked it, or everyone once the pod has passed. Answers

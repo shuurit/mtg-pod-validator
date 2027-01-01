@@ -9555,6 +9555,7 @@ async function loadRosterDiff() {
     }
     rosterDiffData = await res.json();
     renderPlayersTable();
+    renderActivePlayersAdmin();
     if (!isEditingRosterUpdateForm()) renderUpdateAppTab();
     requestRosterBuildHints(computeRosterDiff(rosterDiffData));
   } catch (err) {
@@ -10272,6 +10273,15 @@ function renderRosterUpdateSubmit(formAreaEl, newPlayers, newDecksForExisting) {
 // The admin's switches under Players & Decks. Turning a player off hides
 // them from the whole app (players.active -- see schema.sql); their past
 // games are never touched. Everyone but the admin never sees this section.
+// playgroup.gg members the app doesn't have yet are listed too, switched
+// off, so a new member shows up here without anyone importing them first.
+// Turning one on is what creates their player row (handlePlayerActiveWrite
+// in relay.js) -- until then they're in no list, vote or game.
+function untrackedPlaygroupMembers() {
+  if (!rosterDiffData) return [];
+  return rosterDiffData.members.filter(m => !m.tracked && !rosterUpdateOptimisticallyTrackedUsernames.has(m.username));
+}
+
 function renderActivePlayersAdmin() {
   const host = document.getElementById("active-players-admin");
   if (!host) return;
@@ -10285,7 +10295,7 @@ function renderActivePlayersAdmin() {
   host.appendChild(heading);
   const hint = document.createElement("p");
   hint.className = "hint";
-  hint.textContent = "Only you see this. A player switched off disappears from the app; their games still count.";
+  hint.textContent = "Only you see this. A player switched off disappears from the app; their games still count. Anyone who joins the pod on playgroup.gg shows up here, off until you switch them on.";
   host.appendChild(hint);
 
   // `players`, not podPlayers: podPlayers is filtered by
@@ -10299,6 +10309,7 @@ function renderActivePlayersAdmin() {
   const rows = [
     ...players.map(p => ({ id: p.id, name: p.name, active: true })),
     ...inactivePlayers.map(p => ({ id: p.id, name: p.name, active: false })),
+    ...untrackedPlaygroupMembers().map(m => ({ member: m, name: m.username, active: false })),
   ].sort((a, b) => a.name.localeCompare(b.name));
 
   const list = document.createElement("div");
@@ -10311,14 +10322,14 @@ function renderActivePlayersAdmin() {
     name.textContent = row.name;
     const state = document.createElement("span");
     state.className = "active-admin-state";
-    state.textContent = row.active ? "Active" : "Not active";
+    state.textContent = activeStateLabel(row);
     const sw = document.createElement("button");
     sw.type = "button";
     sw.className = "switch";
     sw.setAttribute("role", "switch");
     sw.setAttribute("aria-checked", String(row.active));
     sw.setAttribute("aria-label", `${row.name} active`);
-    const isMe = currentUser && row.id === currentUser.playerId;
+    const isMe = currentUser && !row.member && row.id === currentUser.playerId;
     // The relay refuses this too -- switching yourself off would hide the
     // very list this switch lives in.
     if (isMe) {
@@ -10338,6 +10349,11 @@ function renderActivePlayersAdmin() {
   host.appendChild(status);
 }
 
+function activeStateLabel(row) {
+  if (row.member) return "New, not active";
+  return row.active ? "Active" : "Not active";
+}
+
 async function setPlayerActive(row, active, sw, stateEl) {
   const status = document.getElementById("active-admin-status");
   sw.disabled = true;
@@ -10346,17 +10362,25 @@ async function setPlayerActive(row, active, sw, stateEl) {
     const res = await fetch(PLAYER_ACTIVE_RELAY_URL, {
       method: "POST",
       headers: authHeaders(),
-      body: JSON.stringify({ playerId: row.id, active }),
+      body: JSON.stringify(row.member ? { playgroupUserId: row.member.user_id, active } : { playerId: row.id, active }),
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    if (row.member) {
+      // Now a player: say so in the roster and known-players data already
+      // loaded, rather than wait for the next poll of playgroup.gg. Their
+      // decks then move from "New player" to new decks for a tracked one.
+      const member = rosterDiffData.members.find(m => m.user_id === row.member.user_id);
+      if (member) Object.assign(member, { tracked: true, mapped_player: body.name });
+      knownPlaygroupPlayers.add(body.name);
+    }
     // Who counts changes the majority on every proposal too.
     await Promise.all([syncFromD1(), loadProposals()]);
     const after = document.getElementById("active-admin-status");
     if (after) after.textContent = `${row.name} is now ${active ? "active" : "not active"}.`;
   } catch (err) {
     sw.disabled = false;
-    stateEl.textContent = row.active ? "Active" : "Not active";
+    stateEl.textContent = activeStateLabel(row);
     if (status) status.textContent = `Couldn't change ${row.name}: ${err.message}`;
   }
 }

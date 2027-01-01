@@ -5873,6 +5873,8 @@ async function handleTableWrite(request, env, session) {
 // ---------- POST /players/active : admin-only roster switch ----------
 // Hides (or brings back) a player across the whole app -- see the
 // players.active comment in schema.sql. Their games are never touched.
+// {playgroupUserId, active: true} is for a playgroup.gg member the app
+// doesn't have yet: it adds them as a player (see addPlaygroupMember).
 async function handlePlayerActiveWrite(request, env, session) {
   if (!(await isAdmin(env, session))) {
     return jsonResponse({ error: "Only the admin can change who's active." }, 403);
@@ -5882,6 +5884,9 @@ async function handlePlayerActiveWrite(request, env, session) {
     body = await request.json();
   } catch {
     return jsonResponse({ error: "Invalid JSON" }, 400);
+  }
+  if (body && Number.isInteger(body.playgroupUserId) && body.active === true) {
+    return addPlaygroupMember(env, body.playgroupUserId);
   }
   if (!body || !Number.isInteger(body.playerId) || typeof body.active !== "boolean") {
     return jsonResponse({ error: "Payload must include playerId (integer) and active (boolean)" }, 400);
@@ -5895,6 +5900,37 @@ async function handlePlayerActiveWrite(request, env, session) {
     .bind(body.active ? 1 : 0, body.playerId).run();
   if (!res.meta.changes) return jsonResponse({ error: `Unknown player: ${body.playerId}` }, 400);
   return jsonResponse({ ok: true, playerId: body.playerId, active: body.active });
+}
+
+// Adds a playgroup.gg member as an active player, with no decks yet --
+// those come in through New Players/Decks like any tracked player's.
+// Membership and the name are read from playgroup.gg here, never taken from
+// the request. Someone who got a player row in the meantime (imported from
+// another phone, say) is just switched on.
+async function addPlaygroupMember(env, userId) {
+  const existing = await env.DB.prepare("SELECT id, name FROM players WHERE playgroup_user_id = ?").bind(userId).first();
+  if (existing) {
+    await env.DB.prepare("UPDATE players SET active = 1 WHERE id = ?").bind(existing.id).run();
+    return jsonResponse({ ok: true, playerId: existing.id, name: existing.name, active: true });
+  }
+  let member;
+  try {
+    const res = await pgFetch(`/playgroups/${PLAYGROUP_ID}/members`, env);
+    if (!res.ok) throw new Error(`playgroup members failed: HTTP ${res.status}`);
+    member = (await res.json()).find(m => Number(m.user_id) === userId);
+  } catch (err) {
+    return jsonResponse({ error: "Couldn't check playgroup.gg's member list", detail: err.message }, 502);
+  }
+  if (!member) return jsonResponse({ error: "They're not in the pod on playgroup.gg." }, 400);
+  // Both columns are UNIQUE. A match is some other player's row (usernames
+  // get reused and renamed -- see schema.sql), so never link to it by guess.
+  const clash = await env.DB.prepare("SELECT name FROM players WHERE name = ?1 OR playgroup_username = ?1").bind(member.username).first();
+  if (clash) {
+    return jsonResponse({ error: `"${member.username}" is already used by the player ${clash.name}.` }, 409);
+  }
+  const insert = await env.DB.prepare("INSERT INTO players (name, playgroup_username, playgroup_user_id, active) VALUES (?1, ?1, ?2, 1)")
+    .bind(member.username, userId).run();
+  return jsonResponse({ ok: true, playerId: insert.meta.last_row_id, name: member.username, active: true }, 201);
 }
 
 // ---------- GET/POST /proposals : Pod Proposals ----------
