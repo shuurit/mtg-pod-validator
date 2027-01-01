@@ -155,6 +155,11 @@ works without one.
   signed in or not); 409 until that season's trophies are locked in. Read by
   `.github/workflows/season-video.yml`, which the relay starts when it locks
   a season's trophies. See `season-video/README.md`.
+- `POST /season-announce?season=<id>` — sends a finished season's winners
+  post to Discord again. `X-Internal-Key` only. Normally nobody needs it:
+  the post goes out by itself when the season's trophies lock in, whether
+  that was the Close the Season button or the next league starting. To
+  resend by hand: Actions tab → Announce Season Winners → Run workflow.
 - `POST /achievements/backfill[?force=true][&season=<id>][&after=<game id>]`
   — one-time (safe-to-rerun) pass that fills in `game_event_stats` (plus
   `games.duration_seconds`/`total_rounds` and the league Elo on

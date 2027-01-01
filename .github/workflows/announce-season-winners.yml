@@ -1,0 +1,26 @@
+name: Announce Season Winners
+
+# Sends a finished season's winners post to Discord again. It normally goes
+# out by itself when the season's trophies lock in (see computeAndMintSeason
+# in cloudflare-worker/relay.js); run this only if it didn't arrive.
+on:
+  workflow_dispatch:
+    inputs:
+      season:
+        description: Season id
+        required: true
+
+permissions: {}
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the relay to post it
+        env:
+          SEASON: ${{ inputs.season }}
+          RELAY_INTERNAL_KEY: ${{ secrets.RELAY_INTERNAL_KEY }}
+        run: |
+          [[ "$SEASON" =~ ^[0-9]+$ ]] || { echo "Bad season id"; exit 1; }
+          curl -sS --fail-with-body -X POST -H "X-Internal-Key: $RELAY_INTERNAL_KEY" \
+            "https://mtg-pod-validator-relay.mattdomi18.workers.dev/season-announce?season=$SEASON"

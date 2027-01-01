@@ -101,7 +101,7 @@
  *   the caller's own pinned trophies. One narrow exception: GET
  *   /players, /games, and /deck-win-rates also accept an X-Internal-Key
  *   header matching INTERNAL_API_KEY in place of a session (and
- *   /season-video-data accepts only that) -- that's
+ *   /season-video-data and /season-announce accept only that) -- that's
  *   scripts/discord_report.py calling in from GitHub Actions
  *   (post-discord-live.yml), which has no Discord account of its own.
  *
@@ -657,13 +657,13 @@ async function resolveSeasonId(env) {
   throw new Error(`Failed to resolve or create a season for league ${leagueId} ("${activeLeague.name}").`);
 }
 
-// "Amass a Gathering Season 4" -> "Season 4", matching the existing "Season
+// "Amass a Gathering Season 4" (or "A mass a gathering season 4") -> "Season 4", matching the existing "Season
 // 3" label, so a new season's name reads the same in Discord posts, the
 // Closing Ceremony title and the season picker. Falls back to the league's
 // full name if stripping would leave nothing.
 function seasonLabelForLeague(name) {
   const full = String(name || "").trim();
-  return full.replace(/^Amass a Gathering\s+/i, "").trim() || full;
+  return full.replace(/^A\s?mass a Gathering\s+/i, "").trim().replace(/^season\b/i, "Season") || full;
 }
 
 // The season every "current season" read scopes to: the one for
@@ -701,41 +701,32 @@ async function handleSeasonClose(request, env, ctx, session) {
     return jsonResponse({ error: "Failed to resolve current season from playgroup.gg", detail: err.message }, 502);
   }
 
-  const row = await env.DB.prepare("SELECT closed_at FROM seasons WHERE id = ?").bind(seasonId).first();
+  const row = await env.DB.prepare(
+    "SELECT label, closed_at, (SELECT COUNT(*) FROM games WHERE season_id = seasons.id) AS games FROM seasons WHERE id = ?"
+  ).bind(seasonId).first();
   if (row.closed_at) {
     return jsonResponse({ ok: true, seasonId, alreadyClosed: true, closedAt: row.closed_at }, 200);
+  }
+  // Starting the next league already ended the last season, so a close right
+  // after it is someone meaning the old one -- and closing can't be undone.
+  if (!row.games) {
+    return jsonResponse({ error: `${row.label} has no games yet. The season before it already ended when this league started.` }, 409);
   }
 
   const closedAt = new Date().toISOString();
   await env.DB.prepare("UPDATE seasons SET closed_at = ?, closed_by_player_id = ? WHERE id = ?")
     .bind(closedAt, session.playerId, seasonId).run();
 
-  // Lock in the season's trophies now, on the request path, rather than on
-  // whoever's first read of the finished season. Awaited so the client's
-  // follow-up GET /achievements finds them already minted -- otherwise that
-  // read could lazily mint before the missing-stats backfill below runs,
-  // freezing a season that's missing its last game. On failure the lazy
-  // mint in handleAchievements still happens on first read, just without
-  // the backfill. (achievementCtx, not ctx: ctx here is the Workers
-  // ExecutionContext.)
-  let precomputed = null;
+  // Lock in the season's trophies now, on the request path, so the client's
+  // follow-up GET /achievements finds them already minted. That also posts
+  // the winners and starts the video (see computeAndMintSeason). On failure
+  // the first read of the finished season does all of it instead.
+  // (ctx here is the Workers ExecutionContext.)
   try {
-    await backfillMissingEventStats(env, seasonId);
-    precomputed = await computeAndMintSeason(env, seasonId, ctx);
+    await computeAndMintSeason(env, seasonId, ctx);
   } catch (err) {
     console.error(`Minting season ${seasonId} at close failed; the first read will mint it instead:`, err);
   }
-
-  // Fire-and-forget, same pattern as handleGamesWrite's post-discord
-  // dispatch below -- the season is already durably closed above; a
-  // failure reaching archidekt-trading-app (down, bad shared key, no
-  // #season_winners channel found, Discord API hiccup) must never fail or
-  // delay this response. Logged only (visible via `wrangler tail`).
-  ctx.waitUntil(
-    announceSeasonWinners(env, seasonId, precomputed).catch(err => {
-      console.error(`Season winners announcement failed for season ${seasonId}:`, err);
-    })
-  );
 
   return jsonResponse({ ok: true, seasonId, alreadyClosed: false, closedAt }, 200);
 }
@@ -4930,7 +4921,8 @@ function formatSeasonWinnersMessage(data) {
   return lines.join("\n");
 }
 
-// Best-effort: called only from handleSeasonClose's ctx.waitUntil, never
+// Best-effort: called from computeAndMintSeason's waitUntil (and, to resend
+// by hand, handleSeasonAnnounce), never
 // awaited on the request/response path. Posts to archidekt-trading-app's
 // shared-secret-gated relay endpoint rather than holding a copy of the real
 // Discord bot token here. Throws on any failure -- the caller's
@@ -4953,6 +4945,38 @@ async function announceSeasonWinners(env, seasonId, precomputed = null) {
   });
   if (!res.ok) {
     throw new Error(`archidekt-trading-app season-winners-announce failed: HTTP ${res.status} ${await res.text().catch(() => "")}`);
+  }
+}
+
+// POST /season-announce?season=<id> -- X-Internal-Key only: sends a finished
+// season's winners post (again), for when the automatic one failed. Run from
+// .github/workflows/announce-season-winners.yml.
+async function handleSeasonAnnounce(env, url) {
+  const seasonId = Number(url.searchParams.get("season"));
+  if (!Number.isInteger(seasonId) || seasonId <= 0) return jsonResponse({ error: "?season must be a season id" }, 400);
+  const minted = await env.DB.prepare("SELECT 1 FROM season_awards WHERE season_id = ? LIMIT 1").bind(seasonId).first();
+  if (!minted) return jsonResponse({ error: `Season ${seasonId}'s trophies aren't locked in yet.` }, 409);
+  try {
+    await announceSeasonWinners(env, seasonId);
+  } catch (err) {
+    return jsonResponse({ error: err.message }, 502);
+  }
+  return jsonResponse({ ok: true, seasonId }, 200);
+}
+
+// Hourly backstop: when the next league starts, the old season only locks in
+// once someone opens it, which the Trophies tab doesn't do by default.
+async function lockInEndedSeasons(env, execCtx) {
+  const { results } = await env.DB.prepare(`
+    SELECT id, playgroup_league_id FROM seasons s
+    WHERE closed_at IS NULL AND playgroup_league_id IS NOT NULL
+      AND EXISTS (SELECT 1 FROM games g WHERE g.season_id = s.id)
+      AND NOT EXISTS (SELECT 1 FROM season_awards a WHERE a.season_id = s.id)
+  `).all();
+  if (!results.length) return;
+  const activeLeague = await getActiveLeagueId(env);
+  for (const s of results) {
+    if (String(s.playgroup_league_id) !== String(activeLeague.id)) await computeAndMintSeason(env, s.id, execCtx);
   }
 }
 
@@ -5063,23 +5087,38 @@ async function mintSeasonAwardsIfNeeded(env, seasonId, computed) {
     c.runnerUp ? c.runnerUp.value ?? null : null,
     c.runnerUp ? c.runnerUp.display : null,
   )));
-  if (inserts.length) await env.DB.batch(inserts);
-  return inserts.length > 0;
+  if (!inserts.length) return false;
+  // A season that ended because the next league started was never marked
+  // closed; do it in the same batch. Only the caller whose rows actually went
+  // in gets true, so two first reads at once can't both announce it.
+  const results = await env.DB.batch([
+    ...inserts,
+    env.DB.prepare("UPDATE seasons SET closed_at = ? WHERE id = ? AND closed_at IS NULL").bind(new Date().toISOString(), seasonId),
+  ]);
+  return results.slice(0, inserts.length).some(r => r.meta.changes > 0);
 }
 
 // Everything a season close needs, in one place: compute the context,
 // every winner and runner-up, and mint them. Used by handleAchievements
 // (lazy, on first read of a finished season) and handleSeasonClose (eager,
 // at the moment of closing).
-// Whichever of them really mints also starts the season's video, so it gets
-// made exactly once however the season ended. (execCtx is the Workers
-// ExecutionContext; the dispatch never holds up the response.)
+// Whichever of them really mints also posts the winners to Discord and starts
+// the season's video, so both happen exactly once however the season ended:
+// the Close the Season button, or the next league starting on playgroup.gg.
+// Both are best-effort and never hold up the response; either can be redone
+// by hand from the repo's Actions tab. (execCtx is the Workers
+// ExecutionContext.)
 async function computeAndMintSeason(env, seasonId, execCtx) {
+  const minted = await env.DB.prepare("SELECT 1 FROM season_awards WHERE season_id = ? LIMIT 1").bind(seasonId).first();
+  if (!minted) await backfillMissingEventStats(env, seasonId); // or the last game could be left out for good
   const achievementCtx = await gatherAchievementContext(env, seasonId);
   const computed = computeSeasonAchievements(achievementCtx);
   if (await mintSeasonAwardsIfNeeded(env, seasonId, computed)) {
     execCtx.waitUntil(requestSeasonVideo(env, seasonId).catch(err => {
       console.error(`season-video dispatch failed for season ${seasonId}:`, err);
+    }));
+    execCtx.waitUntil(announceSeasonWinners(env, seasonId, { achievementCtx, computed }).catch(err => {
+      console.error(`Season winners announcement failed for season ${seasonId}:`, err);
     }));
   }
   return { achievementCtx, computed };
@@ -6971,6 +7010,10 @@ export default {
       return isValidInternalKey ? handleSeasonVideoData(env, url) : jsonResponse({ error: "Forbidden" }, 403);
     }
 
+    if (request.method === "POST" && url.pathname === "/season-announce") {
+      return isValidInternalKey ? handleSeasonAnnounce(env, url) : jsonResponse({ error: "Forbidden" }, 403);
+    }
+
     let session = null;
     if (!usingInternalKey) {
       session = await requireSession(request, env);
@@ -7168,6 +7211,7 @@ export default {
       ctx.waitUntil(runProposalPollSync(env).catch(err => console.error(`proposal poll sync failed: ${err.message}`)));
       return;
     }
+    ctx.waitUntil(lockInEndedSeasons(env, ctx).catch(err => console.error(`season lock-in job failed: ${err.message}`)));
     ctx.waitUntil(
       refreshDeckSnapshots(env, ctx).catch(err => console.error(`deck snapshot job failed: ${err.message}`))
     );

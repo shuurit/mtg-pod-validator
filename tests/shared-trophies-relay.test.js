@@ -21,8 +21,9 @@ function d1(db) {
     bind: (...p) => stmt(sql, p),
     first: async () => db.prepare(sql).get(...params) ?? null,
     all: async () => ({ results: db.prepare(sql).all(...params) }),
+    run: async () => db.prepare(sql).run(...params),
   });
-  return { prepare: sql => stmt(sql), batch: async list => { for (const s of list) db.prepare(s.sql).run(...s.params); } };
+  return { prepare: sql => stmt(sql), batch: async list => list.map(s => ({ meta: { changes: Number(db.prepare(s.sql).run(...s.params).changes) } })) };
 }
 
 // Ann, Bea and Cat with only trophy-relevant rows; ctx is what
@@ -143,22 +144,72 @@ test("the migration keeps every row and matches schema.sql", () => {
   db.exec("INSERT INTO season_awards (season_id, achievement_id, player_id, display) VALUES (3, 'most-decks', 2, 'x')");
 });
 
-test("locking in a season's trophies starts its video once; a failed dispatch is only logged", async () => {
+// Season 4 has one game and its league has ended; Season 5's is the active one.
+function endedSeason() {
   const db = seededDb();
-  db.exec("PRAGMA foreign_keys = OFF");
+  db.exec("UPDATE seasons SET closed_at = NULL, playgroup_league_id = '40' WHERE id = 4");
+  db.exec("INSERT INTO seasons (id, label, playgroup_league_id) VALUES (5, 'Season 5', '50')");
   db.exec("INSERT INTO games (id, season_id, game_num, played_at, pod_size) VALUES (1, 4, 1, '2026-12-01', 2)");
   db.exec("INSERT INTO game_event_stats (game_id, player_id, knockouts) VALUES (1, 1, 2)");
-  const env = { DB: d1(db), GITHUB_TOKEN: "t" };
   const calls = [], waits = [];
-  const execCtx = { waitUntil: p => waits.push(p) };
-  relay.fetch = async (url, init) => { calls.push([url, JSON.parse(init.body)]); return new Response("nope", { status: 500 }); };
+  relay.fetch = async (url, init) => { calls.push([String(url), JSON.parse(init.body)]); return new Response("nope", { status: 500 }); };
   relay.console = { ...console, error() {} };
-  await relay.computeAndMintSeason(env, 4, execCtx);
-  await relay.computeAndMintSeason(env, 4, execCtx);
+  relay.getActiveLeagueId = async () => ({ id: 50, name: "Season 5" });
+  relay.gatherSeasonWinnersData = async () => ({ seasonLabel: "Season 4", placements: [{ place: 1, playerName: "Cat", winRate: 0.5, wins: 1, losses: 1 }], haul: null });
+  const env = { DB: d1(db), GITHUB_TOKEN: "t", INTERNAL_API_KEY: "k" };
+  return { db, env, calls, waits, execCtx: { waitUntil: p => waits.push(p) } };
+}
+const sent = calls => ({ video: calls.filter(c => c[1].event_type === "season-video").length, post: calls.filter(c => c[0].endsWith("/season-winners-announce")).length });
+
+test("a season ended by the next league starting is announced and filmed once, on first read", async () => {
+  const { db, env, calls, waits, execCtx } = endedSeason();
+  const read = () => relay.handleAchievements(new Request("https://x/achievements?season=4"), env, {}, execCtx);
+  await Promise.all([read(), read()]); // two people open it at once
+  await read();
   await Promise.all(waits);
-  assert.equal(calls.length, 1);
-  assert.match(calls[0][0], /mtg-pod-validator\/dispatches$/);
-  assert.deepEqual(calls[0][1], { event_type: "season-video", client_payload: { season: 4 } });
+  assert.deepEqual(sent(calls), { video: 1, post: 1 });
+  assert.deepEqual(calls.find(c => c[1].event_type)[1], { event_type: "season-video", client_payload: { season: 4 } });
+  assert.ok(db.prepare("SELECT closed_at FROM seasons WHERE id = 4").get().closed_at);
+});
+
+test("the hourly job locks in an ended season nobody opened, and leaves the live one alone", async () => {
+  const { db, env, calls, waits, execCtx } = endedSeason();
+  db.exec("INSERT INTO games (id, season_id, game_num, played_at, pod_size) VALUES (2, 5, 1, '2027-01-02', 2)");
+  db.exec("INSERT INTO game_event_stats (game_id, player_id, knockouts) VALUES (2, 1, 2)");
+  await relay.lockInEndedSeasons(env, execCtx);
+  await relay.lockInEndedSeasons(env, execCtx);
+  await Promise.all(waits);
+  assert.deepEqual(sent(calls), { video: 1, post: 1 });
+  assert.equal(db.prepare("SELECT closed_at FROM seasons WHERE id = 5").get().closed_at, null);
+});
+
+test("the close button announces and films once, and refuses a season with no games", async () => {
+  const { db, env, calls, waits, execCtx } = endedSeason();
+  const close = () => relay.handleSeasonClose(new Request("https://x/seasons/close", { method: "POST" }), env, execCtx, { playerId: 1 });
+  assert.equal((await close()).status, 409); // Season 5 is live and empty
+  assert.equal(db.prepare("SELECT closed_at FROM seasons WHERE id = 5").get().closed_at, null);
+  relay.getActiveLeagueId = async () => ({ id: 40, name: "Season 4" });
+  assert.equal((await close()).status, 200);
+  assert.equal((await (await close()).json()).alreadyClosed, true);
+  await Promise.all(waits);
+  assert.deepEqual(sent(calls), { video: 1, post: 1 });
+});
+
+test("resending the post needs the internal key and a locked-in season", async () => {
+  const { db, env, calls } = endedSeason();
+  relay.isRateLimited = async () => false;
+  const post = (q, key) => relay.worker.fetch(new Request(`https://x/season-announce?season=${q}`, { method: "POST", headers: key ? { "X-Internal-Key": key } : {} }), env, { waitUntil() {} });
+  assert.equal((await post(4)).status, 403);
+  assert.equal((await post(4, "k")).status, 409);
+  assert.equal(calls.length, 0);
+  db.exec("INSERT INTO season_awards (season_id, achievement_id, player_id, display) VALUES (4, 'most-decks', 1, 'x')");
+  assert.equal((await post(4, "k")).status, 502); // the fake trading app refuses it
+  assert.deepEqual(sent(calls), { video: 0, post: 1 });
+});
+
+test("a league name becomes a plain season label", () => {
+  for (const name of ["Amass a Gathering Season 5", "A mass a gathering season 5", "Season 5"]) assert.equal(relay.seasonLabelForLeague(name), "Season 5");
+  assert.equal(relay.seasonLabelForLeague("Winter League"), "Winter League");
 });
 
 test("video data needs the internal key and refuses a season that isn't locked in", async () => {
