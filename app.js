@@ -24,6 +24,7 @@ const PLAYGROUP_GAMES_RELAY_URL = RELAY_BASE_URL + "/playgroup-games";
 const ROSTER_DIFF_RELAY_URL = RELAY_BASE_URL + "/roster-diff";
 const ROSTER_UPDATE_RELAY_URL = RELAY_BASE_URL + "/roster";
 const DECK_BRACKET_RELAY_URL = RELAY_BASE_URL + "/decks/bracket";
+const DECK_BRACKET_CHECK_RELAY_URL = RELAY_BASE_URL + "/decks/bracket-check";
 const DECK_POTENTIAL_BRACKET4_RELAY_URL = RELAY_BASE_URL + "/decks/potential-bracket-4";
 const AUTH_ME_RELAY_URL = RELAY_BASE_URL + "/auth/me";
 const AUTH_LOGOUT_RELAY_URL = RELAY_BASE_URL + "/auth/logout";
@@ -973,6 +974,8 @@ function applyPlayersFromD1(data) {
     decks: p.decks.map(d => ({
       id: d.id, name: d.name, power: d.power, playgroupId: d.playgroupId, archived: !!d.archived,
       bracket: d.bracket ?? null, bracketPending: !!d.bracketPending, newDeck: !!d.newDeck,
+      // The relay's check of its list (null from a relay that predates it).
+      bracketCheck: d.bracketCheck || null,
       potentialBracket4: !!d.potentialBracket4, comboFlagged: !!d.comboFlagged,
       comboFlaggedCount: d.comboFlaggedCount ?? 0, comboWindowSize: d.comboWindowSize ?? 0,
       // null/undefined ("never captured") vs. "" (confirmed colorless) vs. a
@@ -2588,6 +2591,84 @@ function uiIcon(name) {
   return `<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UI_ICON_PATHS[name]}</svg>`;
 }
 
+// "Raised to B4" when the bracket check moved this deck up, else null. See
+// "Bracket check" in relay.js; the deck's bracket and power already have it
+// applied by the time they get here.
+function bracketRaisedLabel(deck) {
+  const check = deck && deck.bracketCheck;
+  return check && check.raisedFrom ? `Raised to B${check.floor}` : null;
+}
+
+const bracketRecheck = { deckId: null, error: null }; // the "Check again" in flight, or how it last failed
+
+async function recheckDeckBracket(deck) {
+  if (bracketRecheck.deckId && !bracketRecheck.error) return;
+  bracketRecheck.deckId = deck.id;
+  bracketRecheck.error = null;
+  renderPlayersTable();
+  try {
+    const res = await fetch(DECK_BRACKET_CHECK_RELAY_URL, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ deckId: deck.id }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    await refreshEverything();
+    bracketRecheck.deckId = null;
+  } catch (err) {
+    bracketRecheck.error = err.message;
+  }
+  renderPlayersTable();
+}
+
+// The bracket check's result at the top of a deck's opened plate: where the
+// list puts it, why, and a button to read the list again after changing it.
+function buildBracketCheckPanel(deck) {
+  const check = deck.bracketCheck;
+  if (!check) return null;
+  const wrap = makeEl("section", `bracket-check${check.raisedFrom ? " is-raised" : ""}`);
+  wrap.setAttribute("aria-label", "Bracket check");
+  let lead;
+  if (check.raisedFrom) lead = `Raised from bracket ${check.raisedFrom} to ${check.floor}. Its list doesn't fit anything lower.`;
+  else if (check.floor > 1) lead = `Its list fits bracket ${check.floor} and up.`;
+  else if (check.floor) lead = "Nothing in its list rules out any bracket.";
+  else if (check.status === "no-list") lead = "Bracket not checked: this deck has no decklist link on playgroup.gg.";
+  else if (check.status === "waiting") lead = "Bracket not checked yet.";
+  else lead = `Bracket not checked. ${check.error}`;
+  wrap.append(makeEl("p", "bracket-check-lead", lead));
+  const reasons = bracketCheckReasons(check);
+  if (reasons.length) {
+    const ul = makeEl("ul");
+    for (const r of reasons) {
+      const li = makeEl("li");
+      if (r.url && r.url.startsWith("https://commanderspellbook.com/")) {
+        const a = makeEl("a", null, r.text);
+        a.href = r.url;
+        a.target = "_blank";
+        a.rel = "noopener";
+        li.append(a);
+      } else li.append(r.text);
+      ul.append(li);
+    }
+    wrap.append(ul);
+  }
+  if (check.status === "no-list") return wrap;
+  const foot = makeEl("div", "bracket-check-foot");
+  const busy = bracketRecheck.deckId === deck.id && !bracketRecheck.error;
+  const btn = makeEl("button", "bracket-check-again", busy ? "Checking…" : check.status === "waiting" ? "Check now" : "Check again");
+  btn.type = "button";
+  btn.disabled = busy;
+  btn.addEventListener("click", () => recheckDeckBracket(deck));
+  foot.append(btn);
+  const failed = bracketRecheck.deckId === deck.id ? bracketRecheck.error : null;
+  const when = check.checkedAt ? `Checked ${formatHintDate(check.checkedAt)}` : "";
+  const note = failed ? `Couldn't check: ${failed}` : check.floor && check.error ? `${when}. Last try failed: ${check.error}` : when;
+  if (note) foot.append(makeEl("span", "hint", note));
+  wrap.append(foot);
+  return wrap;
+}
+
 function buildPowerCell(deck) {
   const cell = document.createElement("span");
   cell.className = "power-cell";
@@ -2626,7 +2707,9 @@ function buildPowerCell(deck) {
   const chip = buildPowerChip(deck.power);
   if (deck.bracketPending) {
     chip.classList.add("power-chip-pending");
-    chip.title = `Manually set to Bracket ${deck.bracket} — not yet confirmed by a logged game.`;
+    chip.title = bracketRaisedLabel(deck)
+      ? `Raised to Bracket ${deck.bracket} by the bracket check. Open the deck to see why.`
+      : `Manually set to Bracket ${deck.bracket} — not yet confirmed by a logged game.`;
   }
 
   if (comboBadge) cell.appendChild(comboBadge);
@@ -2654,6 +2737,8 @@ function buildBracketEditRow(deck) {
     const opt = document.createElement("option");
     opt.value = String(b);
     opt.textContent = `Bracket ${b}`;
+    // Lower than its list allows: the relay would raise it straight back.
+    if (deck.bracketCheck && b < deck.bracketCheck.floor) opt.disabled = true;
     select.appendChild(opt);
   }
   select.value = deck.bracket != null ? String(deck.bracket) : "";
@@ -2766,6 +2851,8 @@ function buildDeckPlate(player, deck, pgPower) {
       subParts.push(games);
     }
   }
+  const raised = bracketRaisedLabel(deck);
+  if (raised) subParts.unshift(raised);
   if (pgPower !== null) {
     subParts.push(`Playgroup Power: ${formatPower(pgPower)}`);
   }
@@ -2849,6 +2936,8 @@ function buildDeckTally(player, deck) {
   const panel = document.createElement("div");
   panel.className = "deck-tally";
   panel.id = `deck-tally-${deck.id}`;
+  const bracketPanel = buildBracketCheckPanel(deck);
+  if (bracketPanel) panel.appendChild(bracketPanel);
 
   if (!gameLogLoaded) {
     const wait = document.createElement("p");
@@ -3025,7 +3114,8 @@ function buildVaultBox(player, deck) {
   box.append(buildVaultArt(player, deck), name);
   const tags = [];
   if (deck.newDeck) tags.push(["New", "is-new"]);
-  if (deck.comboFlagged) tags.push(["Combo watch", "is-combo"]);
+  if (bracketRaisedLabel(deck)) tags.push([bracketRaisedLabel(deck), "is-combo"]);
+  else if (deck.comboFlagged) tags.push(["Combo watch", "is-combo"]);
   if (tags.length) {
     const tagLine = document.createElement("span");
     tagLine.className = "vault-box-tags";
@@ -4474,7 +4564,7 @@ function renderPodCorner() {
   // mid-tap mustn't swap the boxes out from under a finger.
   const decks = decksAvailableForSlot(mine);
   const shelf = corner.querySelector(".corner-shelf");
-  const signature = JSON.stringify([me, decks.map(d => d.id), mine.deckId, pending]);
+  const signature = JSON.stringify([me, decks.map(d => [d.id, bracketRaisedLabel(d)]), mine.deckId, pending]);
   // Never under a box that's being dragged: it would vanish mid-gesture.
   if (shelf.dataset.signature !== signature && !podCornerDragging) {
     shelf.dataset.signature = signature;
@@ -4505,7 +4595,11 @@ function renderPodCorner() {
       if (coin) foot.appendChild(coin);
       const meta = document.createElement("span");
       // Games logged, not power -- the same hint the deck panel gives.
-      if (d.comboFlagged) {
+      const raised = bracketRaisedLabel(d);
+      if (raised) {
+        meta.className = "corner-deck-combo";
+        meta.textContent = raised;
+      } else if (d.comboFlagged) {
         meta.className = "corner-deck-combo";
         meta.textContent = "Combo watch";
       } else {
@@ -4513,7 +4607,7 @@ function renderPodCorner() {
       }
       foot.appendChild(meta);
       btn.appendChild(foot);
-      btn.setAttribute("aria-label", `${d.name}${current ? ", sealed in your zone" : ""}${d.comboFlagged ? ", on combo watch" : ""}`);
+      btn.setAttribute("aria-label", `${d.name}${current ? ", sealed in your zone" : ""}${raised ? `, ${raised.toLowerCase().replace(" b", " bracket ")}` : d.comboFlagged ? ", on combo watch" : ""}`);
       btn.addEventListener("click", () => { if (!podPendingPicks.has(me)) pickPodDeck(me, String(d.id)); });
       shelf.appendChild(btn);
     }
@@ -4973,7 +5067,7 @@ function renderPodPanel() {
   // Another phone's change re-renders this one; rebuilding an unchanged
   // panel would reset the deck list's scroll and focus under someone's
   // finger, so only rebuild when something in it actually changed.
-  const signature = JSON.stringify([slot.playerId, i, podSelections.length, slot.deckId, slot.sealed, slot.outOfRange, lastCeiling, decks.map(d => d.id), !!player]);
+  const signature = JSON.stringify([slot.playerId, i, podSelections.length, slot.deckId, slot.sealed, slot.outOfRange, lastCeiling, decks.map(d => [d.id, bracketRaisedLabel(d)]), !!player]);
   if (panel.dataset.signature === signature) return;
   panel.dataset.signature = signature;
   panel.innerHTML = "";
@@ -5029,7 +5123,7 @@ function renderPodPanel() {
     // helps you find it in a 17-deck list without leaking anything.
     const games = document.createElement("span");
     games.className = "pod-deck-games";
-    games.textContent = d.gamesLogged === 1 ? "1 game" : `${d.gamesLogged || 0} games`;
+    games.textContent = bracketRaisedLabel(d) || (d.gamesLogged === 1 ? "1 game" : `${d.gamesLogged || 0} games`);
     btn.appendChild(games);
     btn.addEventListener("click", () => pickPodDeck(slot.playerId, String(d.id)));
     list.appendChild(btn);
@@ -6158,6 +6252,12 @@ function renderPodCheckResults() {
     : (check.passed
       ? "Every deck is within range of the lightest one."
       : "Some decks need to change before this pod plays.") + exemptNote;
+  // Decks the relay couldn't read a list for: judged on the bracket they
+  // were given. A count only, never which ones.
+  const unchecked = check.bracketUncheckedCount || 0;
+  const uncheckedNote = unchecked
+    ? `${unchecked} ${unchecked === 1 ? "deck's list" : "decks' lists"} couldn't be read, so ${unchecked === 1 ? "its bracket wasn't" : "their brackets weren't"} checked for combos and Game Changers.`
+    : "";
   const mark = tone === "good" ? '<path d="M5.5 12.5l4.5 4.5L18.5 7.5"></path>'
     : tone === "bad" ? '<path d="M12 5.5v8M12 18.2v.1"></path>'
     : '<path d="M12 6v6l3.5 2"></path>';
@@ -6167,6 +6267,7 @@ function renderPodCheckResults() {
   verdict.querySelector(".verdict-title").textContent = title;
   verdict.querySelector(".verdict-detail").textContent = detail;
   resultsDiv.appendChild(verdict);
+  if (uncheckedNote) resultsDiv.appendChild(makeEl("p", "hint bracket-unchecked-note", uncheckedNote));
 
   if (!check.allExempt) {
     const inRange = judged.filter(e => e.compatible).length;
@@ -9497,6 +9598,80 @@ function applyRosterBuildHint(deckId) {
   rosterUpdateDeckState.set(key, { ...state, bracket: String(hint.bracket), potentialBracket4: !!notes.b4, fromBuild: true, hintApplied: true });
 }
 
+// ---- Bracket check of new decks ----
+// Each new deck's list goes through the relay's bracket check as its card is
+// drawn: the brackets the list doesn't fit can't be picked, and one that
+// needs bracket 4 or up starts there.
+const rosterBracketChecks = new Map(); // decklist url -> the check, or "pending"
+let rosterBracketQueue = [];
+const ROSTER_BRACKET_BATCH = 5; // BRACKET_CHECK_MAX_URLS in relay.js
+
+function requestRosterBracketCheck(url) {
+  if (!url || rosterBracketChecks.has(url)) return;
+  rosterBracketChecks.set(url, "pending");
+  rosterBracketQueue.push(url);
+  // After the whole group's cards are drawn, so they go together.
+  if (rosterBracketQueue.length === 1) setTimeout(flushRosterBracketChecks, 0);
+}
+
+async function flushRosterBracketChecks() {
+  while (rosterBracketQueue.length) {
+    const urls = rosterBracketQueue.slice(0, ROSTER_BRACKET_BATCH);
+    let results = {};
+    try {
+      const res = await fetch(DECK_BRACKET_CHECK_RELAY_URL, {
+        method: "POST",
+        cache: "no-store",
+        headers: authHeaders(),
+        body: JSON.stringify({ urls }),
+      });
+      if (res.ok) results = (await res.json()).results || {};
+    } catch {
+      // Falls through to "couldn't be checked" below.
+    }
+    for (const url of urls) rosterBracketChecks.set(url, results[url] || { status: "failed", error: "The check didn't answer.", floor: null });
+    // Only now, so a card drawn meanwhile doesn't start a second flush.
+    rosterBracketQueue = rosterBracketQueue.slice(urls.length);
+    document.querySelectorAll(".uta-deck-card").forEach(card => {
+      if (urls.includes(card.dataset.decklistUrl)) applyRosterBracketCheck(card);
+    });
+  }
+}
+
+// Shows a card's check and holds its bracket to it. Runs as the card is
+// built and again when its answer lands, in place, so nothing being typed
+// or tapped elsewhere on the page is lost.
+function applyRosterBracketCheck(card) {
+  const { deckId, decklistUrl } = card.dataset;
+  const note = card.querySelector(".uta-bracket-check");
+  const check = decklistUrl ? rosterBracketChecks.get(decklistUrl) : null;
+  note.innerHTML = "";
+  if (!decklistUrl) { note.textContent = "Bracket not checked: no decklist link on playgroup.gg."; return; }
+  if (!check || check === "pending") { note.textContent = "Checking its list for combos and Game Changers…"; return; }
+  if (!check.floor) { note.textContent = `Bracket not checked. ${check.error || ""}`.trim(); return; }
+  note.append(makeEl("span", null, check.floor > 1 ? `Its list fits bracket ${check.floor} and up.` : "Nothing in its list rules out any bracket."));
+  const reasons = bracketCheckReasons(check);
+  if (reasons.length) {
+    const ul = makeEl("ul");
+    for (const r of reasons) ul.append(makeEl("li", null, r.text));
+    note.append(ul);
+  }
+  const state = rosterUpdateDeckState.get(deckId) || {};
+  const tooLow = state.bracket && Number(state.bracket) < check.floor;
+  if (tooLow || (!state.bracket && check.floor >= 4)) {
+    const bracket = String(check.floor);
+    rosterUpdateDeckState.set(deckId, { ...state, bracket, potentialBracket4: bracket === "3" && !!state.potentialBracket4 });
+    card.querySelector(".uta-deck-bracket").value = bracket;
+    card.querySelector(".uta-deck-b4").hidden = bracket !== "3";
+    syncRosterHintNotes(card, deckId);
+  }
+  const picked = (rosterUpdateDeckState.get(deckId) || {}).bracket;
+  card.querySelectorAll(".uta-bracket-btn").forEach((btn, i) => {
+    btn.disabled = i + 1 < check.floor;
+    btn.setAttribute("aria-pressed", String(picked === String(i + 1)));
+  });
+}
+
 let rosterUpdateSelectedGroupKey = null; // which player's group the dropdown is showing, preserved across renders too
 let rosterUpdateSubmitConfirmation = null; // message to show once, right after a successful submit -- see renderRosterUpdateConfirmationBanner
 
@@ -9706,7 +9881,12 @@ function buildUtaDeckCard(deck) {
       info.appendChild(b4Note);
     }
   }
+  const bracketCheckNote = makeEl("div", "hint uta-bracket-check");
+  bracketCheckNote.setAttribute("aria-live", "polite");
+  info.appendChild(bracketCheckNote);
   card.appendChild(info);
+  card.dataset.deckId = deck.id;
+  card.dataset.decklistUrl = deck.decklist_url || "";
 
   const controls = document.createElement("div");
   controls.className = "uta-deck-card-controls";
@@ -9765,6 +9945,8 @@ function buildUtaDeckCard(deck) {
   controls.appendChild(b4Btn);
 
   card.appendChild(controls);
+  requestRosterBracketCheck(deck.decklist_url);
+  applyRosterBracketCheck(card);
 
   // Sealed until someone opens it: the lid covers the card while its
   // checkbox is clear (see .uta-deck-card:has(...) in style.css), and
@@ -9802,7 +9984,7 @@ function syncRosterHintNotes(card, deckId) {
 }
 
 // The five Commander brackets, by name.
-const BRACKET_NAMES = ["Exhibition", "Core", "Upgraded", "Optimized", "cEDH"];
+const BRACKET_NAMES = ["Exhibition", "Battlecruiser", "Clash", "High-Power", "Unlimited"];
 
 // Wires up live state-capture on a just-rendered group's inputs, so every
 // keystroke/click is saved to rosterUpdateDeckState
@@ -13254,7 +13436,7 @@ function renderDeckBuild() {
     warnings.push(`Your swaps go past the ${formatDollars(build.budget)} budget: ${formatDollars(t.missingCost)} of cards to get in all.`);
   }
   for (const p of build.pinsDropped) {
-    warnings.push(`${p.name} can't stay: ${p.reason === "gameChangers" ? "the Game Changer limit is full" : p.reason === "massLandDenial" ? "no mass land denial at this bracket" : "the extra-turn limit is full"}.`);
+    warnings.push(`${p.name} can't stay: ${p.reason === "gameChangers" ? "the Game Changer limit is full" : p.reason === "fastMana" ? "the fast-mana limit is full" : p.reason === "massLandDenial" ? "no mass land denial at this bracket" : "the extra-turn limit is full"}.`);
   }
   for (const r of build.roleShortfall) {
     const why = r.leftOut
@@ -13282,7 +13464,9 @@ function renderDeckBuild() {
     return li;
   };
   const gcValue = gc.cap === Infinity ? `${gc.count} · no limit` : `${gc.count} of ${gc.cap} ${gc.ok ? "✓" : "✗"}`;
-  const TONES = { pass: "ok", fail: "bad", warn: "warn", unchecked: "unchecked", pending: "unchecked" };
+  const fast = build.checks.fastMana;
+  const fastValue = fast.cap === Infinity ? `${fast.count} · no limit` : `${fast.count} of ${fast.cap} ${fast.ok ? "✓" : "✗"}`;
+  const TONES = { pass: "ok", fail: "bad", unchecked: "unchecked", pending: "unchecked" };
   const mld = build.checks.massLandDenial;
   const turns = build.checks.extraTurns;
   const combo = build.checks.twoCardCombos;
@@ -13301,7 +13485,6 @@ function renderDeckBuild() {
   let comboValue = "not checked";
   if (combo.status === "pending") comboValue = "checking…";
   else if (combo.status === "fail") comboValue = `${comboNames.join("; ")} ✗`;
-  else if (combo.status === "warn") comboValue = `${combo.count} to judge ⚠`;
   else if (combo.status === "pass") comboValue = combo.count ? `${combo.count} · allowed` : "none ✓";
   const comboTitle = combo.status === "unchecked"
     ? "Commander Spellbook couldn't be reached, so this wasn't checked."
@@ -13309,21 +13492,18 @@ function renderDeckBuild() {
 
   checks.append(
     check("Game Changers", gcValue, gc.ok ? "ok" : "bad", gc.cards.join(", ") || null),
+    check("Fast mana", fastValue, fast.ok ? "ok" : "bad", fast.cards.join(", ") || null),
     check("Mass land denial", mldValue, TONES[mld.status], mld.cards.join(", ") || null),
-    check(turns.cap === 0 || turns.cap === Infinity ? "Extra turns" : "Extra turns (no chaining)", turnsValue, TONES[turns.status], turns.cards.join(", ") || null),
+    check(turns.cap === Infinity ? "Extra turns" : "Extra turns (no chaining)", turnsValue, TONES[turns.status], turns.cards.join(", ") || null),
     check("Two-card combos", comboValue, TONES[combo.status], comboTitle),
   );
 
   // The combos themselves, linked to Spellbook, whenever any were found.
-  // Bracket 3 bans only early-game infinite combos, and "early" is the
-  // player's call, so there they're a warning with the mana each needs.
   let comboNote = null;
   if (combo.combos.length) {
-    const lead = combo.status === "warn"
-      ? "Bracket 3 allows two-card combos unless they win early. Judge these:"
-      : combo.status === "fail"
-        ? `Bracket ${build.bracket} allows no two-card combos. Swap a piece of each:`
-        : "Two-card combos in this deck:";
+    const lead = combo.status === "fail"
+      ? `Bracket ${build.bracket} allows no two-card combos. Swap a piece of each:`
+      : "Two-card combos in this deck:";
     comboNote = makeEl("div", `db-combos db-combos-${TONES[combo.status]}`);
     comboNote.append(makeEl("p", null, lead));
     const ul = makeEl("ul");
@@ -14840,6 +15020,7 @@ function myDeckCardWhy(card, side) {
   if (side === "out") {
     const bits = [];
     if (card.breaks === "gameChangers") bits.push("over the Game Changer limit");
+    if (card.breaks === "fastMana") bits.push("over the fast-mana limit");
     if (card.breaks === "massLandDenial") bits.push("mass land denial isn't allowed");
     if (card.breaks === "extraTurns") bits.push("over the extra-turn limit");
     if (!card.onEdhrec) bits.push(`not in EDHREC's list at Bracket ${myDecksUi.bracket}`);
@@ -15016,6 +15197,7 @@ function renderMyDeckUpgrade() {
   const a = plan.after.checks;
   checks.append(
     myDeckCheckLine("Game Changers", b.gameChangers, a.gameChangers),
+    myDeckCheckLine("Fast mana", b.fastMana, a.fastMana),
     myDeckCheckLine("Mass land denial", b.massLandDenial, a.massLandDenial),
     myDeckCheckLine("Extra turns", b.extraTurns, a.extraTurns),
   );

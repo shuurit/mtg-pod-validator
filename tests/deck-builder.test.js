@@ -123,6 +123,22 @@ test("Game Changers are capped at the bracket's limit", () => {
   assert.equal(BRACKET_RULES[3].gameChangers, 3);
 });
 
+test("fast-mana Game Changers: none in 1-3, three in 4, any number in 5", () => {
+  const names = ["Mana Vault", "Chrome Mox", "Mox Diamond", "Mox Opal", "Grim Monolith"];
+  const fast = names.map(n => card(n, { type: "artifact", synergy: 95, gameChanger: true }));
+  const cands = [...fast, ...pool()];
+  for (const [bracket, expected] of [[1, 0], [2, 0], [3, 0], [4, 3], [5, 5]]) {
+    const b = buildDeck(data(cands, owning(cands), bracket));
+    assert.equal(b.checks.fastMana.count, expected, `bracket ${bracket}`);
+    assert.equal(b.checks.fastMana.ok, true);
+    assert.equal(b.size, 99);
+  }
+  const check = bracketChecks([fast[0]], 3).fastMana;
+  assert.deepEqual([check.status, check.cards], ["fail", ["Mana Vault"]]);
+  const b3 = buildDeck(data(pool(), owning(pool()), 3));
+  assert.equal(pickBlockReason(b3, collectionPick("Mana Vault", { gameChanger: true }), null), "Bracket 3 allows no fast-mana Game Changers");
+});
+
 test("without the Tagger flags, land denial and extra turns are unchecked, never passing", () => {
   const b = buildDeck(data(pool(), { connected: false }));
   assert.equal(b.tagsChecked, false);
@@ -140,7 +156,7 @@ const BRACKETS = [1, 2, 3, 4, 5];
 const flagged = (cards) => data(cards, owning(cards), 3, { tagsChecked: true });
 const withBracket = (d, bracket) => ({ ...d, bracket });
 
-test("mass land denial is left out in brackets 1-3 and allowed in 4-5", () => {
+test("mass land denial is left out in brackets 1-4 and allowed in 5", () => {
   const mld = Array.from({ length: 3 }, (_, i) => card(`Armageddon ${i}`, { type: "sorcery", synergy: 95, massLandDenial: true }));
   const cands = [...mld, ...pool()];
   const d = flagged(cands);
@@ -151,7 +167,7 @@ test("mass land denial is left out in brackets 1-3 and allowed in 4-5", () => {
     assert.equal(b.size, 99, `bracket ${bracket}`);
     assert.equal(check.ok, true, `bracket ${bracket}`);
     assert.equal(check.status, "pass", `bracket ${bracket}`);
-    if (bracket <= 3) {
+    if (bracket <= 4) {
       assert.equal(inDeck, 0, `bracket ${bracket} skips it`);
       assert.equal(check.allowed, false);
     } else {
@@ -162,17 +178,17 @@ test("mass land denial is left out in brackets 1-3 and allowed in 4-5", () => {
   }
 });
 
-test("extra turns: none in bracket 1, one (no chaining) in 2-3, any number in 4-5", () => {
+test("extra turns: one (no chaining) in 1-3, any number in 4-5", () => {
   const turns = Array.from({ length: 4 }, (_, i) => card(`Time Warp ${i}`, { type: "sorcery", synergy: 95, extraTurn: true }));
   const d = flagged([...turns, ...pool()]);
-  for (const [bracket, expected] of [[1, 0], [2, 1], [3, 1], [4, 4], [5, 4]]) {
+  for (const [bracket, expected] of [[1, 1], [2, 1], [3, 1], [4, 4], [5, 4]]) {
     const b = buildDeck(withBracket(d, bracket));
     assert.equal(b.cards.filter(c => c.extraTurn).length, expected, `bracket ${bracket}`);
     assert.equal(b.checks.extraTurns.count, expected, `bracket ${bracket}`);
     assert.equal(b.checks.extraTurns.ok, true, `bracket ${bracket}`);
     assert.equal(b.size, 99);
   }
-  assert.deepEqual([1, 2, 3].map(n => BRACKET_RULES[n].extraTurns), [0, 1, 1]);
+  assert.deepEqual([1, 2, 3].map(n => BRACKET_RULES[n].extraTurns), [1, 1, 1]);
 });
 
 test("a budget's upgrades never bring in mass land denial or a second extra turn", () => {
@@ -205,14 +221,14 @@ test("the checks fail and name the cards when a list breaks the bracket", () => 
     assert.equal(c.extraTurns.ok, false, `bracket ${bracket}`);
     assert.deepEqual(c.extraTurns.cards, ["Time Warp", "Temporal Manipulation"]);
   }
-  // One extra turn is fine in 2-3 (nothing to chain), not in 1.
+  // One extra turn is fine in 1-3: nothing to chain.
   const one = [card("Time Warp", { extraTurn: true })];
-  assert.equal(bracketChecks(one, 1, { tagsChecked: true }).extraTurns.ok, false);
+  assert.equal(bracketChecks(one, 1, { tagsChecked: true }).extraTurns.ok, true);
   assert.equal(bracketChecks(one, 2, { tagsChecked: true }).extraTurns.ok, true);
   assert.equal(bracketChecks(one, 3, { tagsChecked: true }).extraTurns.ok, true);
   for (const bracket of [4, 5]) {
     const c = bracketChecks(list, bracket, { tagsChecked: true });
-    assert.equal(c.massLandDenial.ok, true, `bracket ${bracket}`);
+    assert.equal(c.massLandDenial.ok, bracket === 5, `bracket ${bracket}`);
     assert.equal(c.extraTurns.ok, true, `bracket ${bracket}`);
   }
 });
@@ -221,8 +237,8 @@ test("the checks fail and name the cards when a list breaks the bracket", () => 
 const combo = (a, b) => ({ id: `${a}-${b}`, cards: [a, b], produces: ["Infinite mana"] });
 const found = { checked: true, combos: [combo("Dramatic Reversal", "Isochron Scepter")] };
 
-test("two-card combos fail brackets 1-2, warn in 3, pass in 4-5", () => {
-  const expected = { 1: ["fail", false], 2: ["fail", false], 3: ["warn", null], 4: ["pass", true], 5: ["pass", true] };
+test("two-card combos fail brackets 1-3, pass in 4-5", () => {
+  const expected = { 1: ["fail", false], 2: ["fail", false], 3: ["fail", false], 4: ["pass", true], 5: ["pass", true] };
   for (const bracket of BRACKETS) {
     const c = bracketChecks([], bracket, { combos: found }).twoCardCombos;
     assert.deepEqual([c.status, c.ok], expected[bracket], `bracket ${bracket}`);
@@ -267,7 +283,7 @@ test("a combo's mana cost is what its two cards cost to cast, commander included
   // bracketChecks attaches it to every combo it reports.
   const answer = { checked: true, combos: [combo("Sanguine Bond", "Exquisite Blood")] };
   const c = bracketChecks(deck, 3, { combos: answer, commander }).twoCardCombos;
-  assert.equal(c.status, "warn");
+  assert.equal(c.status, "fail");
   assert.equal(c.combos[0].manaCost, 10);
 });
 
@@ -854,7 +870,9 @@ test("a collection pick the bracket won't take says why", () => {
   assert.equal(pickBlockReason(b2, collectionPick("Armageddon", { massLandDenial: true }), null), "Bracket 2 allows no mass land denial");
   assert.equal(pickBlockReason(b2, collectionPick("Divination"), null), null);
   const b1 = buildDeck(data(cands, owning(cands), 1, { tagsChecked: true }));
-  assert.equal(pickBlockReason(b1, collectionPick("Time Warp", { extraTurn: true }), null), "Bracket 1 allows no extra turns");
+  assert.equal(pickBlockReason(b1, collectionPick("Time Warp", { extraTurn: true }), null), null);
+  const b1Turn = { ...b1, cards: [...b1.cards, card("Temporal Mastery", { extraTurn: true })] };
+  assert.equal(pickBlockReason(b1Turn, collectionPick("Time Warp", { extraTurn: true }), null), "Bracket 1 allows one extra-turn card (no chaining)");
   // Replacing a Game Changer with another keeps the count: allowed.
   const gcs = Array.from({ length: 3 }, (_, i) => card(`GC ${i}`, { type: "instant", synergy: 90, gameChanger: true }));
   const b3 = buildDeck(data([...gcs, ...cands], owning([...gcs, ...cands]), 3));

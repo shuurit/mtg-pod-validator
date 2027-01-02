@@ -566,25 +566,61 @@ function pairOrder(a, b, slugOf = deckBuilderSlug) {
 }
 
 
-// Wizards' Commander Brackets.
+// Wizards' Commander Brackets, as of the December 14, 2026 update.
 //   gameChangers   the most Game Changers a deck may run.
+//   fastMana       how many of those may be fast mana (FAST_MANA).
 //   massLandDenial whether any mass land denial is allowed.
-//   extraTurns     the most extra-turn cards. Bracket 1 bans extra turns;
-//                  2 and 3 ban *chaining* them, which a deck can't do with
-//                  only one, so they get 1.
-//   twoCardCombos  "banned" (any two-card combo fails), "early" (only
-//                  early-game infinite ones are banned -- the player judges
-//                  "early", so found combos are a warning), or "allowed".
+//   extraTurns     the most extra-turn cards. 1-3 bar *intending* to take
+//                  more than one extra turn; Wizards' rule of thumb is no
+//                  more than one such card, so they get 1.
+//   twoCardCombos  "banned" (any two-card combo fails) or "allowed". Bracket
+//                  3's old "not before turn six" exception is gone.
 // The card flags (gameChanger, massLandDenial, extraTurn) come from the
 // relay; two-card combos are found after the build by Commander Spellbook,
 // through the relay's POST /deck-builder/combos.
 const BRACKET_RULES = {
-  1: { name: "Exhibition", gameChangers: 0, massLandDenial: false, extraTurns: 0, twoCardCombos: "banned" },
-  2: { name: "Core", gameChangers: 0, massLandDenial: false, extraTurns: 1, twoCardCombos: "banned" },
-  3: { name: "Upgraded", gameChangers: 3, massLandDenial: false, extraTurns: 1, twoCardCombos: "early" },
-  4: { name: "Optimized", gameChangers: Infinity, massLandDenial: true, extraTurns: Infinity, twoCardCombos: "allowed" },
-  5: { name: "cEDH", gameChangers: Infinity, massLandDenial: true, extraTurns: Infinity, twoCardCombos: "allowed" },
+  1: { name: "Exhibition", gameChangers: 0, fastMana: 0, massLandDenial: false, extraTurns: 1, twoCardCombos: "banned" },
+  2: { name: "Battlecruiser", gameChangers: 0, fastMana: 0, massLandDenial: false, extraTurns: 1, twoCardCombos: "banned" },
+  3: { name: "Clash", gameChangers: 3, fastMana: 0, massLandDenial: false, extraTurns: 1, twoCardCombos: "banned" },
+  4: { name: "High-Power", gameChangers: 6, fastMana: 3, massLandDenial: false, extraTurns: Infinity, twoCardCombos: "allowed" },
+  5: { name: "Unlimited", gameChangers: Infinity, fastMana: Infinity, massLandDenial: true, extraTurns: Infinity, twoCardCombos: "allowed" },
 };
+
+// Wizards' "Permanent Fast Mana" Game Changers. Must match FAST_MANA in
+// relay.js, which checks the pod's own decks.
+const FAST_MANA = new Set([
+  "ancient tomb", "chrome mox", "gaea's cradle", "gemstone caverns", "grim monolith", "lion's eye diamond",
+  "mana vault", "mishra's workshop", "mox amber", "mox diamond", "mox opal", "serra's sanctum",
+]);
+
+function isFastMana(card) {
+  return !!(card && card.gameChanger && FAST_MANA.has(String(card.name || "").toLowerCase()));
+}
+
+// The relay's bracket check of a deck (bracketCheckView in relay.js) as
+// lines to show: why its floor is what it is, then anything to look at.
+// [{ text, url }]; url only for a combo's Spellbook page.
+function bracketCheckReasons(check) {
+  if (!check) return [];
+  const out = [];
+  for (const c of check.combos || []) {
+    const does = (c.produces || [])[0];
+    out.push({ text: `Two-card combo: ${c.cards.join(" + ")}${does ? ` (${does.charAt(0).toLowerCase()}${does.slice(1)})` : ""}`, url: c.url || null });
+  }
+  const fast = check.fastMana || [];
+  const gc = check.gameChangers || [];
+  if (fast.length) out.push({ text: `Fast mana: ${fast.join(", ")}`, url: null });
+  if (gc.length) out.push({ text: `${gc.length} Game Changer${gc.length === 1 ? "" : "s"}: ${gc.join(", ")}`, url: null });
+  for (const r of check.review || []) {
+    out.push({
+      text: r.kind === "massLandDenial"
+        ? `Worth a look: ${r.cards.join(", ")} can count as mass land denial, which only bracket 5 allows`
+        : `Worth a look: ${r.cards.length} extra-turn cards (${r.cards.join(", ")}). Brackets 1 to 3 expect one at most`,
+      url: null,
+    });
+  }
+  return out;
+}
 
 // Whether the relay's candidates carry the mass land denial / extra turn
 // flags. It sends tagsChecked: true only when both Scryfall Tagger lists
@@ -740,6 +776,7 @@ function buildDeck(data, opts = {}) {
   const taken = new Set();
   const typeCount = {};
   let gameChangers = 0;
+  let fastMana = 0;
   let extraTurns = 0;
   let spent = 0;
   // A card the bracket forbids outright, whatever's already in the deck.
@@ -750,6 +787,7 @@ function buildDeck(data, opts = {}) {
   // Why the bracket won't take this card right now, or null if it will.
   const bracketBlock = card => {
     if (card.gameChanger && gameChangers >= rules.gameChangers) return "gameChangers";
+    if (isFastMana(card) && fastMana >= rules.fastMana) return "fastMana";
     if (forbidden(card)) return "massLandDenial";
     if (card.extraTurn && extraTurns >= rules.extraTurns) return "extraTurns";
     return null;
@@ -775,6 +813,7 @@ function buildDeck(data, opts = {}) {
     picked.push(card);
     typeCount[card.type] = (typeCount[card.type] || 0) + 1;
     if (card.gameChanger) gameChangers++;
+    if (isFastMana(card)) fastMana++;
     if (card.extraTurn) extraTurns++;
     return true;
   };
@@ -859,6 +898,7 @@ function buildDeck(data, opts = {}) {
         // The player's own picks are never upgraded away.
         if (p.type !== card.type || p.status === "missing" || p.pinned) continue;
         if (card.gameChanger && !p.gameChanger && gameChangers >= rules.gameChangers) continue;
+        if (isFastMana(card) && !isFastMana(p) && fastMana >= rules.fastMana) continue;
         if (card.extraTurn && !p.extraTurn && extraTurns >= rules.extraTurns) continue;
         // Never swap out a card a role minimum is leaning on, unless the
         // upgrade fills that role too.
@@ -873,6 +913,8 @@ function buildDeck(data, opts = {}) {
       taken.add(card.oracleId);
       if (weakest.gameChanger) gameChangers--;
       if (card.gameChanger) gameChangers++;
+      if (isFastMana(weakest)) fastMana--;
+      if (isFastMana(card)) fastMana++;
       if (weakest.extraTurn) extraTurns--;
       if (card.extraTurn) extraTurns++;
       spent += card.price;
@@ -936,8 +978,6 @@ function buildDeck(data, opts = {}) {
 
 // The finished deck against its bracket. Every check has a status:
 //   "pass" / "fail"  checked, and ok is true / false
-//   "warn"           found something the player has to judge (Bracket 3's
-//                    "early-game" combos); ok is null
 //   "unchecked"      couldn't be checked (Tagger lists or Spellbook
 //                    unavailable); ok is null, never shown as passing
 //   "pending"        two-card combos only: Spellbook hasn't answered yet
@@ -952,7 +992,9 @@ function bracketChecks(cards, bracket, opts = {}) {
   const verdict = ok => ({ status: ok ? "pass" : "fail", ok });
 
   const gc = cards.filter(c => c.gameChanger);
+  const fast = cards.filter(isFastMana);
   const checks = {
+    fastMana: { count: fast.length, cap: rules.fastMana, ...verdict(fast.length <= rules.fastMana), cards: names(fast) },
     gameChangers: { count: gc.length, cap: rules.gameChangers, ...verdict(gc.length <= rules.gameChangers), cards: names(gc) },
   };
 
@@ -999,7 +1041,6 @@ function combosCheck(answer, rule) {
   const combos = answer.combos.filter(c => c && Array.isArray(c.cards) && c.cards.length === 2);
   const base = { rule, combos, count: combos.length };
   if (!combos.length || rule === "allowed") return { ...base, status: "pass", ok: true };
-  if (rule === "early") return { ...base, status: "warn", ok: null };
   return { ...base, status: "fail", ok: false };
 }
 
@@ -1026,7 +1067,7 @@ const SWAP_OPTION_COUNT = 5;
 // minimum the trade would drop below (roleNote), which doesn't block it.
 // Why the bracket won't take `incoming` into `build` in place of `outgoing`
 // (a card leaving the deck, or null when nothing specific goes), or null if
-// it will: the Game Changer cap, mass land denial, the extra-turn limit.
+// it will: the Game Changer and fast-mana caps, mass land denial, the extra-turn limit.
 // Used by swaps and by picks from the player's collection.
 function pickBlockReason(build, incoming, outgoing) {
   const rules = BRACKET_RULES[build.bracket] || BRACKET_RULES[3];
@@ -1038,11 +1079,15 @@ function pickBlockReason(build, incoming, outgoing) {
       ? `Bracket ${n} allows no Game Changers`
       : `Bracket ${n} allows ${rules.gameChangers} Game Changers, and the deck has ${gc}`;
   }
+  const fast = build.cards.filter(isFastMana).length;
+  if (isFastMana(incoming) && !isFastMana(outgoing) && fast >= rules.fastMana) {
+    return rules.fastMana === 0
+      ? `Bracket ${n} allows no fast-mana Game Changers`
+      : `Bracket ${n} allows ${rules.fastMana} fast-mana Game Changers, and the deck has ${fast}`;
+  }
   if (incoming.massLandDenial && !rules.massLandDenial) return `Bracket ${n} allows no mass land denial`;
   if (incoming.extraTurn && !(outgoing && outgoing.extraTurn) && turns >= rules.extraTurns) {
-    return rules.extraTurns === 0
-      ? `Bracket ${n} allows no extra turns`
-      : `Bracket ${n} allows one extra-turn card (no chaining)`;
+    return `Bracket ${n} allows one extra-turn card (no chaining)`;
   }
   return null;
 }
@@ -1230,6 +1275,7 @@ function upgradeData(data, current) {
 function upgradeBreaks(card, currentChecks) {
   if (!currentChecks) return null;
   if (card.gameChanger && currentChecks.gameChangers && currentChecks.gameChangers.status === "fail") return "gameChangers";
+  if (isFastMana(card) && currentChecks.fastMana && currentChecks.fastMana.status === "fail") return "fastMana";
   if (card.massLandDenial && currentChecks.massLandDenial && currentChecks.massLandDenial.status === "fail") return "massLandDenial";
   if (card.extraTurn && currentChecks.extraTurns && currentChecks.extraTurns.status === "fail") return "extraTurns";
   return null;
@@ -1381,7 +1427,7 @@ if (typeof module !== "undefined") {
     pickBlockReason, mergeCollectionPicks, wantsFolderName, missingCardsForWants, wantsHandoffUrl,
     mergeBinderGems, binderGemsList, SWAP_GEM_COUNT,
     snapshotBuildOptions, snapshotBuild, savedBuildTitle, savedBuildGroups, savedBuildToText, savedComboVerdict, buildHintNotes,
-    BRACKET_RULES, DEFAULT_WEIGHTS, ROLE_MINIMUMS, ROLE_LABELS, roleCounts, cardStatus, scoreCard, deckTemplate, splitBasics,
+    BRACKET_RULES, FAST_MANA, isFastMana, bracketCheckReasons, DEFAULT_WEIGHTS, ROLE_MINIMUMS, ROLE_LABELS, roleCounts, cardStatus, scoreCard, deckTemplate, splitBasics,
     buildDeck, candidatePool, swapOptions, applySwap, SWAP_OPTION_COUNT, bracketChecks, combosCheck, comboManaCost, comboRequest, tagsChecked, deckToText, typeOrder,
     planUpgrade, upgradeData, UPGRADE_DEFAULT_SWAPS, UPGRADE_SWAP_CHOICES, archidektDeckCards, archidektDeckName, isStrugglingDeck, featuredDeck, deckNameScore,
   };
