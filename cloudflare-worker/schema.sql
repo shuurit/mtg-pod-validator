@@ -118,7 +118,8 @@ CREATE TABLE decks (
   decklist_url TEXT,
   -- The bracket the deck's owner set on playgroup.gg itself. Kept apart
   -- from `bracket` above (this app's own manual declaration) and never
-  -- copied into it -- the two are compared, not merged.
+  -- copied into it. Used as the deck's bracket when `bracket` is NULL (see
+  -- applyPlaygroupBracket in relay.js).
   playgroup_bracket INTEGER
 );
 

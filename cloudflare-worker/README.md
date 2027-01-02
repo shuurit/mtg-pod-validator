@@ -120,7 +120,8 @@ works without one.
   app once you know its id. Not used by the app.
 - `GET /players` — every player and their decks, with each deck's current
   power (most recent logged game's calculated strength, falling back to
-  its baseline). What app.js's Deck Strength Validator and Games to Update
+  its baseline) and bracket (the app's own declaration, else playgroup.gg's;
+  `bracketCheck.listedTooLow` flags one its list rules out). What app.js's Deck Strength Validator and Games to Update
   read.
 - `GET /games` — one row per player per game, every season's full history,
   every stored formula value. What app.js's Games to Update/Player Win

@@ -434,6 +434,7 @@ function isValidRosterUpdatePayload(payload) {
   const validDeck = d =>
     d && typeof d === "object" && typeof d.name === "string" && d.name && typeof d.power === "number" &&
     (d.potentialBracket4 === undefined || typeof d.potentialBracket4 === "boolean") &&
+    (d.declaredBracket === undefined || d.declaredBracket === null || validBracket(d.declaredBracket) !== null) &&
     (d.colorIdentity === undefined || d.colorIdentity === null || typeof d.colorIdentity === "string");
 
   const validNewPlayer = p =>
@@ -1257,8 +1258,10 @@ async function handleRosterWrite(request, env) {
     if (!player) {
       return jsonResponse({ error: `Unknown player: ${d.player}` }, 400);
     }
-    await env.DB.prepare("INSERT INTO decks (player_id, name, baseline_power, playgroup_deck_id, playgroup_deck_name, new_deck, potential_bracket_4, color_identity) VALUES (?, ?, ?, ?, ?, 1, ?, ?)")
-      .bind(player.id, d.name, d.power, d.playgroupDeckId != null ? String(d.playgroupDeckId) : null, d.playgroupDeckName ?? null, d.potentialBracket4 ? 1 : 0, d.colorIdentity ?? null).run();
+    // declaredBracket: a bracket picked over the one playgroup.gg has, kept
+    // as the app's own so the next sync doesn't undo the pick.
+    await env.DB.prepare("INSERT INTO decks (player_id, name, baseline_power, playgroup_deck_id, playgroup_deck_name, new_deck, potential_bracket_4, color_identity, bracket) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)")
+      .bind(player.id, d.name, d.power, d.playgroupDeckId != null ? String(d.playgroupDeckId) : null, d.playgroupDeckName ?? null, d.potentialBracket4 ? 1 : 0, d.colorIdentity ?? null, d.declaredBracket ?? null).run();
     createdDecks.push({ player: d.player, name: d.name });
   }
 
@@ -1853,11 +1856,32 @@ async function handleRosterDiff(env, ctx) {
 // here by a manual declaration instead of a new game. The moment a real
 // game gets logged at that bracket, the two agree and the override quietly
 // stops mattering -- real game data always wins over a manual guess.
-// A newly declared bracket (decks.bracket) that no logged game has played
-// at yet stands in for the deck's power until one does. Shared by /players
-// and the live table's check so both always agree on a deck's power.
+// With nothing declared here, the bracket the owner set on playgroup.gg
+// (decks.playgroup_bracket, which playgroup.gg fills from Archidekt) is used
+// the same way -- see applyPlaygroupBracket.
+//
+// A newly declared bracket that no logged game has played at yet stands in
+// for the deck's power until one does. Shared by /players and the live
+// table's check so both always agree on a deck's power.
 function isBracketPending(d) {
-  return d.bracket_override != null && d.bracket_override !== d.last_logged_bracket;
+  if (d.bracket_override == null) return false;
+  // A deck with no games yet was added at a bracket (baseline_power), so
+  // playgroup.gg saying the same one is nothing new.
+  const playsAt = d.last_logged_bracket ?? (d.bracket_source === "playgroup" ? Math.floor(d.computed_power) : null);
+  return d.bracket_override !== playsAt;
+}
+
+// A deck row with playgroup.gg's bracket standing in where the app has no
+// declaration of its own. bracket_source: "app" (the pencil in the Vault),
+// "playgroup", or null when neither has one. Runs before applyBracketFloor.
+function applyPlaygroupBracket(d) {
+  if (d.bracket_override != null) return { ...d, bracket_source: "app" };
+  const pg = validBracket(d.playgroup_bracket);
+  return pg ? { ...d, bracket_override: pg, bracket_source: "playgroup" } : { ...d, bracket_source: null };
+}
+
+function validBracket(b) {
+  return Number.isInteger(b) && b >= 1 && b <= 5 ? b : null;
 }
 
 function effectiveDeckPower(d) {
@@ -1882,7 +1906,7 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
 
   const { results: deckRows } = await env.DB.prepare(`
     SELECT d.id, d.player_id, d.name, d.playgroup_deck_id, d.archived, d.new_deck,
-           d.potential_bracket_4, d.bracket AS bracket_override, d.color_identity, d.decklist_url,
+           d.potential_bracket_4, d.bracket AS bracket_override, d.playgroup_bracket, d.color_identity, d.decklist_url,
            (SELECT gr.bracket FROM game_results gr JOIN games g ON g.id = gr.game_id
             WHERE gr.deck_id = d.id ORDER BY g.id DESC LIMIT 1) AS last_logged_bracket,
            COALESCE(
@@ -1914,7 +1938,7 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
   const bracketChecks = await readBracketChecks(env);
   const decksByPlayer = {};
   for (const row of deckRows) {
-    const d = applyBracketFloor(row, bracketChecks.get(row.id));
+    const d = applyBracketFloor(applyPlaygroupBracket(row), bracketChecks.get(row.id));
     const bracketPending = isBracketPending(d);
     (decksByPlayer[d.player_id] ||= []).push({
       id: d.id,
@@ -1922,7 +1946,15 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
       power: effectiveDeckPower(d),
       bracket: d.bracket_override,
       bracketPending,
-      bracketCheck: bracketCheckView(bracketChecks.get(d.id), d.decklist_url || bracketChecks.get(d.id)?.url, d.bracket_raised_from),
+      // Where that bracket came from, and the two it's picked from: the
+      // app's own declaration (what the pencil edits) and playgroup.gg's.
+      bracketSource: d.bracket_source,
+      declaredBracket: row.bracket_override ?? null,
+      playgroupBracket: validBracket(row.playgroup_bracket),
+      bracketCheck: {
+        ...bracketCheckView(bracketChecks.get(d.id), d.decklist_url || bracketChecks.get(d.id)?.url, d.bracket_raised_from),
+        listedTooLow: bracketListedTooLow(row, bracketChecks.get(d.id)),
+      },
       // Explicitly maintained (decks.new_deck), not inferred from
       // game_results -- see schema.sql. Set Up Pod exempts these from the
       // power-spread check (see evaluatePod in app.js): baseline_power is
@@ -2246,7 +2278,7 @@ async function computeDeckWinRatesData(env, seasonId) {
 async function playerDeckRecords(env, playerId) {
   const seasonId = await getCurrentSeasonId(env);
   const { results } = await env.DB.prepare(`
-    SELECT d.id AS deck_id, d.name, d.color_identity, d.bracket, d.commander_art_url, d.partner_art_url,
+    SELECT d.id AS deck_id, d.name, d.color_identity, COALESCE(d.bracket, d.playgroup_bracket) AS bracket, d.commander_art_url, d.partner_art_url,
            COUNT(gr.result) AS games_played,
            COALESCE(SUM(CASE WHEN gr.result = 1 THEN 1 ELSE 0 END), 0) AS wins,
            AVG(g.pod_size) AS avg_pod_size
@@ -3289,6 +3321,20 @@ function applyBracketFloor(d, check) {
   const floor = check ? check.floor : null;
   if (!floor || at >= floor) return { ...d, bracket_raised_from: null };
   return { ...d, bracket_override: floor, bracket_raised_from: at };
+}
+
+// The flag for a deck whose stated bracket its own list rules out (a
+// Bracket 2 with an infinite combo in it): { bracket, source }, or null.
+// Only brackets someone stated count, not ones a game was logged at. Said
+// even when the deck isn't raised, because the app's own declaration is
+// already high enough: playgroup.gg and Archidekt still have it wrong.
+function bracketListedTooLow(row, check) {
+  const floor = check ? check.floor : null;
+  if (!floor) return null;
+  const declared = row.bracket_override ?? null;
+  if (declared != null && declared < floor) return { bracket: declared, source: "app" };
+  const pg = validBracket(row.playgroup_bracket);
+  return pg && pg < floor ? { bracket: pg, source: "playgroup" } : null;
 }
 
 // What the app shows for a deck's check. status: "ok"; "failed" (the last
@@ -5950,12 +5996,12 @@ function rangePower(power) {
 }
 
 // The decks a table check or pick needs, with power worked out exactly the
-// way /players does (applyBracketFloor, effectiveDeckPower), then rounded by rangePower, so the
+// way /players does (applyPlaygroupBracket, applyBracketFloor, effectiveDeckPower), then rounded by rangePower, so the
 // server's verdict always matches the numbers the app shows. `where` is a fixed fragment,
 // never user input; only the bound values vary.
 async function fetchTableDecks(env, where, binds) {
   const { results } = await env.DB.prepare(`
-    SELECT d.id, d.player_id, d.archived, d.new_deck, d.bracket AS bracket_override,
+    SELECT d.id, d.player_id, d.archived, d.new_deck, d.bracket AS bracket_override, d.playgroup_bracket,
            (SELECT gr.bracket FROM game_results gr JOIN games g ON g.id = gr.game_id
             WHERE gr.deck_id = d.id ORDER BY g.id DESC LIMIT 1) AS last_logged_bracket,
            COALESCE(
@@ -5968,7 +6014,7 @@ async function fetchTableDecks(env, where, binds) {
     FROM decks d WHERE ${where}
   `).bind(...binds).all();
   const checks = await readBracketChecks(env);
-  return results.map(row => applyBracketFloor(row, checks.get(row.id))).map(d => ({
+  return results.map(row => applyBracketFloor(applyPlaygroupBracket(row), checks.get(row.id))).map(d => ({
     id: d.id,
     bracketChecked: !!(checks.get(d.id) && checks.get(d.id).floor),
     playerId: d.player_id,
