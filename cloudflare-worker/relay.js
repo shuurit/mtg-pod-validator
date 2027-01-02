@@ -3108,7 +3108,7 @@ async function handleDeckBuilderCombos(request) {
 // December 14, 2026 rules:
 //   no Game Changers in 1-2, up to 3 in 3, up to 6 in 4
 //   no fast-mana Game Changers in 1-3, up to 3 in 4
-//   no two-card combos in 1-3
+//   no infinite two-card combos in 1-3 (the pod's reading of Wizards' rule)
 // That's the deck's floor. Wherever a deck's bracket or power is read
 // (computePlayersData, fetchTableDecks) a deck sitting lower is treated as
 // being at its floor -- see applyBracketFloor. Nothing is written to
@@ -3176,11 +3176,12 @@ function parseArchidektList(deck) {
   return { commanders, cards };
 }
 
-// Whether a two-card combo moves a deck to bracket 4: anything infinite
-// (the pod's rule, including combos that need some setup), and anything
-// Spellbook itself puts at 4 or up, like one that just wins the game.
+// Whether a two-card combo moves a deck to bracket 4: only infinite ones,
+// including those that need some setup. That's the pod's rule. Spellbook's
+// own bracket isn't used: it puts Noctis + Vorpal Sword (11 mana, one player
+// out) at 4. So a combo that wins outright without looping isn't caught.
 function comboNeedsBracket4(combo) {
-  return (combo.produces || []).some(p => /^(near-)?infinite/i.test(p)) || (combo.bracket || 0) >= 4;
+  return (combo.produces || []).some(p => /^(near-)?infinite/i.test(p));
 }
 
 function bracketFacts(cards, combos) {

@@ -119,12 +119,12 @@ test("a deck already at or above its floor keeps its own power", async () => {
   assert.deepEqual(at(null, 2, 2.6, null), [null, null]);
 });
 
-test("only two-card combos that go infinite, or that Spellbook puts at 4, count", () => {
+test("only two-card combos that go infinite count, whatever bracket Spellbook gives them", () => {
   const { ctx } = setup();
   const floor = (produces, bracket) => ctx.bracketFloor(ctx.bracketFacts([], [{ cards: ["A", "B"], produces, bracket, url: "" }]));
   assert.equal(floor(["Infinite damage"], 1), 4, "even one that needs setup");
   assert.equal(floor(["Near-infinite lifegain"], null), 4);
-  assert.equal(floor(["Target opponent loses the game"], 4), 4);
+  assert.equal(floor(["Target opponent loses the game"], 4), 1);
   assert.equal(floor(["Lock"], 3), 1);
   assert.equal(floor(["Draw a card"], null), 1);
 });
