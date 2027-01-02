@@ -224,3 +224,30 @@ test("POST /decks/bracket-check: one deck stored, or new lists without storing",
   assert.equal(s.sql.prepare("SELECT COUNT(*) n FROM deck_bracket_checks").get().n, 1);
   for (const bad of [null, {}, { urls: [] }, { urls: Array.from({ length: 6 }, (_, i) => `https://archidekt.com/decks/${i}`) }]) assert.equal((await go(bad))[0], 400);
 });
+
+test("a deck linked in the Decks tab is checked from that list, and playgroup.gg's link wins", async () => {
+  const s = setup();
+  s.sql.exec("INSERT INTO deck_archidekt_links (deck_id, decklist_url) VALUES (3, 'https://archidekt.com/decks/101'), (2, 'https://archidekt.com/decks/101')");
+  assert.equal((await s.deck(3)).bracketCheck.status, "waiting");
+  await s.ctx.refreshBracketChecks(s.env, null, 20);
+  const d = await s.deck(3);
+  assert.deepEqual([d.power, d.bracketCheck.status, d.bracketCheck.floor, d.bracketCheck.raisedFrom], [4, "ok", 4, 2]);
+  assert.equal((await s.deck(2)).bracketCheck.floor, 1, "read from its playgroup.gg list");
+  const r = await s.ctx.handleBracketCheck(s.post({ deckId: 3 }), s.env);
+  assert.equal(r.status, 200);
+
+  // Linked to another deck: the old result no longer counts.
+  s.sql.exec("UPDATE deck_archidekt_links SET decklist_url = 'https://archidekt.com/decks/102' WHERE deck_id = 3");
+  const moved = await s.deck(3);
+  assert.deepEqual([moved.power, moved.bracketCheck.status], [2.4, "waiting"]);
+});
+
+test("the link migration makes schema.sql's table, and skips decks that don't exist", () => {
+  const s = setup();
+  const cols = () => JSON.stringify(s.sql.prepare("PRAGMA table_info(deck_archidekt_links)").all());
+  const want = cols();
+  s.sql.exec("DROP TABLE deck_archidekt_links");
+  s.sql.exec(read("cloudflare-worker/migration_2027_01_deck_archidekt_links.sql"));
+  assert.equal(cols(), want);
+  assert.deepEqual(s.sql.prepare("SELECT deck_id FROM deck_archidekt_links").all().map(r => r.deck_id), [1, 3]);
+});

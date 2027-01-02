@@ -1922,7 +1922,7 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
       power: effectiveDeckPower(d),
       bracket: d.bracket_override,
       bracketPending,
-      bracketCheck: bracketCheckView(bracketChecks.get(d.id), d.decklist_url, d.bracket_raised_from),
+      bracketCheck: bracketCheckView(bracketChecks.get(d.id), d.decklist_url || bracketChecks.get(d.id)?.url, d.bracket_raised_from),
       // Explicitly maintained (decks.new_deck), not inferred from
       // game_results -- see schema.sql. Set Up Pod exempts these from the
       // power-spread check (see evaluatePod in app.js): baseline_power is
@@ -3104,8 +3104,7 @@ async function handleDeckBuilderCombos(request) {
 }
 
 // ---------- Bracket check ----------
-// Reads a deck's Archidekt list (decks.decklist_url, synced from
-// playgroup.gg) and works out the lowest bracket it fits under Wizards'
+// Reads a deck's Archidekt list (DECK_LIST_URL below) and works out the lowest bracket it fits under Wizards'
 // December 14, 2026 rules:
 //   no Game Changers in 1-2, up to 3 in 3, up to 6 in 4
 //   no fast-mana Game Changers in 1-3, up to 3 in 4
@@ -3131,6 +3130,14 @@ const BRACKET_CHECK_TABLE_WAIT_MS = 9000;
 const BRACKET_CHECK_JOB_MAX_AGE_HOURS = 20;
 const BRACKET_CHECK_JOB_PER_RUN = 4;
 const BRACKET_CHECK_MAX_URLS = 5;
+
+// The list a deck is checked against: its playgroup.gg decklist link, or
+// without one the Archidekt deck it's linked to in the Decks tab
+// (deck_archidekt_links). Kept in its own table because decks.decklist_url
+// is overwritten by every playgroup.gg sync. Use with DECK_LIST_FROM.
+const DECK_LIST_URL = "COALESCE(d.decklist_url, l.decklist_url)";
+const DECK_LIST_FROM = "decks d LEFT JOIN deck_archidekt_links l ON l.deck_id = d.id";
+const NO_DECK_LIST = "This deck has no Archidekt link. Link it in the Decks tab, or add its decklist on playgroup.gg.";
 
 // Wizards' "Permanent Fast Mana" Game Changers (Dec 14, 2026). Must match
 // FAST_MANA in deck-builder.js.
@@ -3248,19 +3255,22 @@ async function storeBracketCheck(env, deckId, url, result) {
   ).bind(deckId, url, result.floor, JSON.stringify(result.facts)).run();
 }
 
-// deck id -> its stored check, for the list it has now. Empty if the table
+// deck id -> { url, tried, floor, facts, checkedAt, error } for every deck
+// with a list; tried is false until it's first checked. Empty if the tables
 // can't be read, so a problem here never takes down /players or the pod.
 async function readBracketChecks(env) {
   const out = new Map();
   try {
     const { results } = await env.DB.prepare(
-      `SELECT c.deck_id, c.floor, c.facts_json, c.checked_at, c.error
-       FROM deck_bracket_checks c JOIN decks d ON d.id = c.deck_id AND d.decklist_url = c.decklist_url`
+      `SELECT d.id AS deck_id, ${DECK_LIST_URL} AS url, c.attempted_at, c.floor, c.facts_json, c.checked_at, c.error
+       FROM ${DECK_LIST_FROM}
+       LEFT JOIN deck_bracket_checks c ON c.deck_id = d.id AND c.decklist_url = ${DECK_LIST_URL}
+       WHERE ${DECK_LIST_URL} IS NOT NULL`
     ).all();
     for (const r of results) {
       let facts = null;
       try { facts = JSON.parse(r.facts_json); } catch { facts = null; }
-      out.set(r.deck_id, { floor: facts ? r.floor : null, facts, checkedAt: r.checked_at, error: r.error });
+      out.set(r.deck_id, { url: r.url, tried: !!r.attempted_at, floor: facts ? r.floor : null, facts, checkedAt: r.checked_at, error: r.error });
     }
   } catch (err) {
     console.error(`bracket checks read failed: ${err.message}`);
@@ -3284,7 +3294,7 @@ function applyBracketFloor(d, check) {
 // try failed; floor and facts are the last good ones, if any); "waiting"
 // (not tried yet); "no-list".
 function bracketCheckView(check, url, raisedFrom) {
-  const status = !url ? "no-list" : !check ? "waiting" : check.error ? "failed" : "ok";
+  const status = !url ? "no-list" : !check || check.tried === false ? "waiting" : check.error ? "failed" : "ok";
   return {
     status,
     error: (check && check.error) || null,
@@ -3299,9 +3309,9 @@ function bracketCheckView(check, url, raisedFrom) {
 // null), whose last try is older than maxAgeHours. Returns how many.
 async function refreshBracketChecks(env, ids, maxAgeHours, limit = 12) {
   const { results } = await env.DB.prepare(
-    `SELECT d.id, d.decklist_url FROM decks d
-     LEFT JOIN deck_bracket_checks c ON c.deck_id = d.id AND c.decklist_url = d.decklist_url
-     WHERE d.decklist_url IS NOT NULL AND d.archived = 0
+    `SELECT d.id, ${DECK_LIST_URL} AS decklist_url FROM ${DECK_LIST_FROM}
+     LEFT JOIN deck_bracket_checks c ON c.deck_id = d.id AND c.decklist_url = ${DECK_LIST_URL}
+     WHERE ${DECK_LIST_URL} IS NOT NULL AND d.archived = 0
        AND (?1 IS NULL OR d.id IN (SELECT value FROM json_each(?1)))
        AND (c.attempted_at IS NULL OR c.attempted_at <= datetime('now', ?2))
      ORDER BY c.attempted_at ASC LIMIT ?3`
@@ -3318,9 +3328,9 @@ async function handleBracketCheck(request, env) {
   const body = await request.json().catch(() => null);
   const noStore = { "Cache-Control": "no-store" };
   if (body && Number.isInteger(body.deckId)) {
-    const deck = await env.DB.prepare("SELECT id, decklist_url FROM decks WHERE id = ?").bind(body.deckId).first();
+    const deck = await env.DB.prepare(`SELECT d.id, ${DECK_LIST_URL} AS decklist_url FROM ${DECK_LIST_FROM} WHERE d.id = ?`).bind(body.deckId).first();
     if (!deck) return jsonResponse({ error: `Unknown deck: ${body.deckId}` }, 400);
-    if (!deck.decklist_url) return jsonResponse({ error: "This deck has no decklist link on playgroup.gg." }, 400);
+    if (!deck.decklist_url) return jsonResponse({ error: NO_DECK_LIST }, 400);
     const result = await readBracketCheck(deck.decklist_url);
     await storeBracketCheck(env, deck.id, deck.decklist_url, result);
     if (result.error) return jsonResponse({ error: result.error }, 502);
@@ -3941,6 +3951,19 @@ async function handleMyDecks(env, session) {
   }, 200, noStore);
 }
 
+// The relay's own copy of a Decks tab link, so the bracket check can find
+// the deck's list (see DECK_LIST_URL). null unlinks.
+async function storeDeckArchidektLink(env, podDeckId, archidektDeckId) {
+  if (archidektDeckId == null) {
+    await env.DB.prepare("DELETE FROM deck_archidekt_links WHERE deck_id = ?").bind(podDeckId).run();
+    return;
+  }
+  await env.DB.prepare(
+    `INSERT INTO deck_archidekt_links (deck_id, decklist_url) VALUES (?, ?)
+     ON CONFLICT(deck_id) DO UPDATE SET decklist_url = excluded.decklist_url`
+  ).bind(podDeckId, `https://archidekt.com/decks/${archidektDeckId}`).run();
+}
+
 async function handleMyDeckLink(request, env, session) {
   const body = await request.json().catch(() => ({}));
   const podDeckId = Number(body.podDeckId);
@@ -3954,6 +3977,11 @@ async function handleMyDeckLink(request, env, session) {
     commanderUid: typeof body.commanderUid === "string" ? body.commanderUid : null,
   });
   if (!answer.ok) return jsonResponse({ error: answer.error || "Couldn't save the link. Try again." }, answer.status === 400 ? 400 : 502);
+  try {
+    await storeDeckArchidektLink(env, podDeckId, archidektDeckId);
+  } catch (err) {
+    console.error(`deck link store failed: ${err.message}`);
+  }
   return jsonResponse(answer, 200, { "Cache-Control": "no-store" });
 }
 

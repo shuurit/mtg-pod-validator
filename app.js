@@ -2633,7 +2633,7 @@ function buildBracketCheckPanel(deck) {
   if (check.raisedFrom) lead = `Raised from bracket ${check.raisedFrom} to ${check.floor}. Its list doesn't fit anything lower.`;
   else if (check.floor > 1) lead = `Its list fits bracket ${check.floor} and up.`;
   else if (check.floor) lead = "Nothing in its list rules out any bracket.";
-  else if (check.status === "no-list") lead = "Bracket not checked: this deck has no decklist link on playgroup.gg.";
+  else if (check.status === "no-list") lead = "Bracket not checked: this deck has no Archidekt link. Link it in the Decks tab, or add its decklist on playgroup.gg.";
   else if (check.status === "waiting") lead = "Bracket not checked yet.";
   else lead = `Bracket not checked. ${check.error}`;
   wrap.append(makeEl("p", "bracket-check-lead", lead));

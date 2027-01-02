@@ -375,6 +375,9 @@ works without one.
     extra-turn cards are reported, never enforced.
   - **How it's applied:** when decks are read (`applyBracketFloor`), never
     written to `decks.bracket`. A failed check keeps the last good result.
+  - **Which list:** the deck's playgroup.gg decklist link, else the Archidekt
+    deck it's linked to in the Decks tab (`deck_archidekt_links`, written by
+    `POST /my-decks/link`; needs `migration_2027_01_deck_archidekt_links.sql`).
   - Needs `migration_2027_01_deck_bracket_checks.sql` run first; without it
     nothing is checked, and everything else works as before.
 
