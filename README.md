@@ -32,6 +32,11 @@ small Cloudflare Worker relay backed by a Cloudflare D1 database. Works great
   bracket allows is raised to the lowest bracket it fits, in the Vault, the
   pod's spread check and the game form, until its list changes. Open a deck
   in the Vault to see why, or to check it again.
+- **Brackets from playgroup.gg** — a deck uses the bracket its owner set on
+  playgroup.gg (which takes it from Archidekt), unless one is set here with
+  the pencil in the Vault, which wins. Without either, it's the bracket of its
+  last logged game. A deck listed lower than its own list allows is flagged
+  "Listed B2, needs B4", and still counts as the higher one.
 - **Player Win Rates** — playgroup.gg's tracked win rate side-by-side with
   the app's own calculated Player Adjusted Win Rate.
 

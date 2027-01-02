@@ -9308,6 +9308,7 @@ button.bracket-check-again { min-height: 44px; }
 .bracket-check-foot .hint { margin: 0; font-size: 0.78rem; }
 .bracket-check a { color: inherit; }
 .hint.uta-bracket-check { margin: 4px 0 0; font-size: 0.78rem; }
+.uta-bracket-wrong { color: var(--warn); }
 button.uta-bracket-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .bracket-unchecked-note { margin: 0 0 12px; }
 @media (max-width: 480px) {

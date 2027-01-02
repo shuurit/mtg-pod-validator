@@ -974,6 +974,11 @@ function applyPlayersFromD1(data) {
     decks: p.decks.map(d => ({
       id: d.id, name: d.name, power: d.power, playgroupId: d.playgroupId, archived: !!d.archived,
       bracket: d.bracket ?? null, bracketPending: !!d.bracketPending, newDeck: !!d.newDeck,
+      // Whose bracket that is ("app", "playgroup" or null), and the one set
+      // with the pencil. A relay that predates these only knew the latter.
+      bracketSource: d.bracketSource ?? null,
+      declaredBracket: d.declaredBracket !== undefined ? d.declaredBracket : d.bracket ?? null,
+      playgroupBracket: d.playgroupBracket ?? null,
       // The relay's check of its list (null from a relay that predates it).
       bracketCheck: d.bracketCheck || null,
       potentialBracket4: !!d.potentialBracket4, comboFlagged: !!d.comboFlagged,
@@ -2599,6 +2604,13 @@ function bracketRaisedLabel(deck) {
   return check && check.raisedFrom ? `Raised to B${check.floor}` : null;
 }
 
+// The flag on a deck someone listed at a bracket its own list rules out
+// (an infinite combo in a Bracket 2): "Listed B2, needs B4", else null.
+function bracketListedLabel(deck) {
+  const check = deck && deck.bracketCheck;
+  return check && check.listedTooLow ? `Listed B${check.listedTooLow.bracket}, needs B${check.floor}` : null;
+}
+
 const bracketRecheck = { deckId: null, error: null }; // the "Check again" in flight, or how it last failed
 
 async function recheckDeckBracket(deck) {
@@ -2627,10 +2639,14 @@ async function recheckDeckBracket(deck) {
 function buildBracketCheckPanel(deck) {
   const check = deck.bracketCheck;
   if (!check) return null;
-  const wrap = makeEl("section", `bracket-check${check.raisedFrom ? " is-raised" : ""}`);
+  const listed = check.listedTooLow;
+  const wrap = makeEl("section", `bracket-check${check.raisedFrom || listed ? " is-raised" : ""}`);
   wrap.setAttribute("aria-label", "Bracket check");
   let lead;
-  if (check.raisedFrom) lead = `Raised from bracket ${check.raisedFrom} to ${check.floor}. Its list doesn't fit anything lower.`;
+  if (listed) {
+    const where = listed.source === "playgroup" ? "on playgroup.gg" : "in this app";
+    lead = `Wrong bracket: listed as ${listed.bracket} ${where}, but its list needs ${check.floor}. It counts as bracket ${deck.bracket} here.`;
+  } else if (check.raisedFrom) lead = `Raised from bracket ${check.raisedFrom} to ${check.floor}. Its list doesn't fit anything lower.`;
   else if (check.floor > 1) lead = `Its list fits bracket ${check.floor} and up.`;
   else if (check.floor) lead = "Nothing in its list rules out any bracket.";
   else if (check.status === "no-list") lead = "Bracket not checked: this deck has no Archidekt link. Link it in the Decks tab, or add its decklist on playgroup.gg.";
@@ -2709,7 +2725,9 @@ function buildPowerCell(deck) {
     chip.classList.add("power-chip-pending");
     chip.title = bracketRaisedLabel(deck)
       ? `Raised to Bracket ${deck.bracket} by the bracket check. Open the deck to see why.`
-      : `Manually set to Bracket ${deck.bracket} — not yet confirmed by a logged game.`;
+      : deck.bracketSource === "playgroup"
+        ? `Bracket ${deck.bracket} on playgroup.gg — not yet confirmed by a logged game.`
+        : `Manually set to Bracket ${deck.bracket} — not yet confirmed by a logged game.`;
   }
 
   if (comboBadge) cell.appendChild(comboBadge);
@@ -2723,7 +2741,8 @@ function buildPowerCell(deck) {
 // Inline "declare a new bracket" form, swapped in for buildPowerCell while
 // a deck is in bracketEditingDeckIds -- see POST /decks/bracket in
 // relay.js. "No override" (bracket: null) clears a previous declaration
-// and falls back to whatever's actually been logged.
+// and falls back to playgroup.gg's bracket, or without one to whatever's
+// actually been logged.
 function buildBracketEditRow(deck) {
   const wrap = document.createElement("span");
   wrap.className = "bracket-edit";
@@ -2731,7 +2750,7 @@ function buildBracketEditRow(deck) {
   const select = document.createElement("select");
   const blankOpt = document.createElement("option");
   blankOpt.value = "";
-  blankOpt.textContent = "No override";
+  blankOpt.textContent = deck.playgroupBracket ? `Use playgroup.gg's (B${deck.playgroupBracket})` : "No override";
   select.appendChild(blankOpt);
   for (let b = 1; b <= 5; b++) {
     const opt = document.createElement("option");
@@ -2741,7 +2760,7 @@ function buildBracketEditRow(deck) {
     if (deck.bracketCheck && b < deck.bracketCheck.floor) opt.disabled = true;
     select.appendChild(opt);
   }
-  select.value = deck.bracket != null ? String(deck.bracket) : "";
+  select.value = deck.declaredBracket != null ? String(deck.declaredBracket) : "";
 
   const saveBtn = document.createElement("button");
   saveBtn.className = "icon-btn";
@@ -2851,7 +2870,7 @@ function buildDeckPlate(player, deck, pgPower) {
       subParts.push(games);
     }
   }
-  const raised = bracketRaisedLabel(deck);
+  const raised = bracketListedLabel(deck) || bracketRaisedLabel(deck);
   if (raised) subParts.unshift(raised);
   if (pgPower !== null) {
     subParts.push(`Playgroup Power: ${formatPower(pgPower)}`);
@@ -2909,8 +2928,8 @@ function allGameRowIndex() {
   return allRowIndexCache.index;
 }
 
-// The bracket a Vault box shows. /players only sends a declared one
-// (decks.bracket), so most decks came through empty; after that comes the
+// The bracket a Vault box shows. /players sends the declared one or
+// playgroup.gg's; a deck with neither comes through empty, and shows the
 // bracket of the deck's latest logged game in any season, then
 // playgroup.gg's own rating for the deck.
 function deckDisplayBracket(player, deck) {
@@ -3114,7 +3133,8 @@ function buildVaultBox(player, deck) {
   box.append(buildVaultArt(player, deck), name);
   const tags = [];
   if (deck.newDeck) tags.push(["New", "is-new"]);
-  if (bracketRaisedLabel(deck)) tags.push([bracketRaisedLabel(deck), "is-combo"]);
+  const bracketFlag = bracketListedLabel(deck) || bracketRaisedLabel(deck);
+  if (bracketFlag) tags.push([bracketFlag, "is-combo"]);
   else if (deck.comboFlagged) tags.push(["Combo watch", "is-combo"]);
   if (tags.length) {
     const tagLine = document.createElement("span");
@@ -3139,7 +3159,7 @@ function buildVaultBox(player, deck) {
   games.textContent = `${gameCount} ${gameCount === 1 ? "game" : "games"}`;
   foot.append(bracket, games);
   box.appendChild(foot);
-  box.setAttribute("aria-label", `${deck.name}, ${player.name}'s deck, ${bracketNum ? "bracket " + bracketNum : "no bracket yet"}, ${gameCount} games logged ${vaultScopeText()}. Open ${player.name}'s decks.`);
+  box.setAttribute("aria-label", `${deck.name}, ${player.name}'s deck, ${bracketNum ? "bracket " + bracketNum : "no bracket yet"}${bracketFlag ? ` (${bracketFlag})` : ""}, ${gameCount} games logged ${vaultScopeText()}. Open ${player.name}'s decks.`);
   box.addEventListener("click", () => {
     playerBlockToggle = { id: player.id, opening: true };
     expandedPlayerId = player.id;
@@ -9529,7 +9549,7 @@ function calculateGameToUpdate(pgGame, box, resultsEl) {
 // (globally unique across the whole roster, not just per player) for deck
 // rows. These are the actual source of truth for what gets submitted -- rendering just
 // reflects them, it never invents the checked/power values on its own.
-const rosterUpdateDeckState = new Map(); // deckId (string) -> { checked, bracket }
+const rosterUpdateDeckState = new Map(); // deckId (string) -> { checked, bracket, listedBracket }
 
 // ---- Brackets from saved Build a Deck builds ----
 // A new deck whose commander(s) match one of its player's saved Build a
@@ -9649,14 +9669,16 @@ function applyRosterBracketCheck(card) {
   if (!decklistUrl) { note.textContent = "Bracket not checked: no decklist link on playgroup.gg."; return; }
   if (!check || check === "pending") { note.textContent = "Checking its list for combos and Game Changers…"; return; }
   if (!check.floor) { note.textContent = `Bracket not checked. ${check.error || ""}`.trim(); return; }
-  note.append(makeEl("span", null, check.floor > 1 ? `Its list fits bracket ${check.floor} and up.` : "Nothing in its list rules out any bracket."));
+  const state = rosterUpdateDeckState.get(deckId) || {};
+  if (state.listedBracket && state.listedBracket < check.floor) {
+    note.append(makeEl("strong", "uta-bracket-wrong", `Wrong bracket: listed as ${state.listedBracket} on playgroup.gg, but its list needs ${check.floor}.`));
+  } else note.append(makeEl("span", null, check.floor > 1 ? `Its list fits bracket ${check.floor} and up.` : "Nothing in its list rules out any bracket."));
   const reasons = bracketCheckReasons(check);
   if (reasons.length) {
     const ul = makeEl("ul");
     for (const r of reasons) ul.append(makeEl("li", null, r.text));
     note.append(ul);
   }
-  const state = rosterUpdateDeckState.get(deckId) || {};
   const tooLow = state.bracket && Number(state.bracket) < check.floor;
   if (tooLow || (!state.bracket && check.floor >= 4)) {
     const bracket = String(check.floor);
@@ -9689,13 +9711,23 @@ let rosterUpdateSubmitConfirmation = null; // message to show once, right after 
 function ensureRosterUpdateDeckStateDefault(deck) {
   const key = String(deck.id);
   if (!rosterUpdateDeckState.has(key)) {
-    // Left blank ("Select bracket…") rather than pre-filled from
-    // playgroup.gg's rating -- the deck's actual baseline is the bracket
-    // itself once picked (e.g. Bracket 3 -> baseline_power 3.0), so this
-    // is a deliberate choice, not a suggestion, and shouldn't default to
-    // one; see the submit handler in renderRosterUpdateSubmit.
-    rosterUpdateDeckState.set(key, { checked: false, bracket: "", potentialBracket4: false });
+    // Starts at the bracket its owner set on playgroup.gg (which fills it
+    // from Archidekt), and blank ("Select bracket…") without one. The
+    // bracket check raises it if the list needs more, and nothing is added
+    // until the card is opened and submitted. Not playgroup.gg's power
+    // level: that's a rating, not a bracket.
+    const listed = Number.isInteger(deck.bracket) && deck.bracket >= 1 && deck.bracket <= 5 ? deck.bracket : null;
+    rosterUpdateDeckState.set(key, { checked: false, bracket: listed ? String(listed) : "", listedBracket: listed, potentialBracket4: false });
   }
+}
+
+// A new deck's bracket when it was picked over playgroup.gg's, so the relay
+// keeps it as the app's own; null when it's playgroup.gg's, or only what the
+// bracket check raised that to (the relay raises it by itself, and stops
+// once the list is fixed).
+function pickedOverPlaygroup(bracket, listed, floor) {
+  if (!listed || bracket === Math.max(listed, floor || 0)) return null;
+  return bracket;
 }
 
 // True while the user has focus somewhere inside the Update the App tab --
@@ -9863,6 +9895,7 @@ function buildUtaDeckCard(deck) {
     sub.textContent = subParts.join(" · ");
     info.appendChild(sub);
   }
+  if (state.listedBracket) info.appendChild(makeEl("div", "uta-deck-card-hint", `Bracket ${state.listedBracket} on playgroup.gg.`));
   // Where a pre-picked bracket (and flag) came from, while they're still
   // the saved build's (requestRosterBuildHints).
   const hint = rosterBuildHints.get(String(deck.id));
@@ -10286,7 +10319,9 @@ function renderRosterUpdateSubmit(formAreaEl, newDecksForExisting) {
           const bracket = parseInt(state.bracket, 10);
           if (!Number.isInteger(bracket) || bracket < 1 || bracket > 5) return;
           // The potential Bracket 4 flag only means anything at Bracket 3.
-          payload.newDecksForExisting.push({ player: g.player, name: d.commander_name, power: bracket, playgroupDeckId: d.id, playgroupDeckName: d.name, potentialBracket4: bracket === 3 && !!state.potentialBracket4, colorIdentity: d.color_identity ?? null });
+          const check = rosterBracketChecks.get(d.decklist_url);
+          const declaredBracket = pickedOverPlaygroup(bracket, state.listedBracket, check && check.floor);
+          payload.newDecksForExisting.push({ declaredBracket, player: g.player, name: d.commander_name, power: bracket, playgroupDeckId: d.id, playgroupDeckName: d.name, potentialBracket4: bracket === 3 && !!state.potentialBracket4, colorIdentity: d.color_identity ?? null });
           submittedDeckIds.push(String(d.id));
         });
       });
