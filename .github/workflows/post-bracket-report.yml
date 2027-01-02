@@ -1,0 +1,34 @@
+name: Post Bracket Report
+
+# Posts the decks with an infinite two-card combo to Discord (see
+# scripts/post_bracket_report.py). "Preview only" prints it in the run's log
+# instead of posting.
+on:
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Preview only (don't post)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Post to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.SEASON_STAT_WEBHOOK }}
+          RELAY_INTERNAL_KEY: ${{ secrets.RELAY_INTERNAL_KEY }}
+        run: python scripts/post_bracket_report.py ${{ inputs.preview && '--dry-run' || '' }}
