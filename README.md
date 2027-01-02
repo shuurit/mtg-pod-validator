@@ -27,7 +27,7 @@ small Cloudflare Worker relay backed by a Cloudflare D1 database. Works great
   Each deck's list is bracket-checked first, and brackets it doesn't fit
   can't be picked.
 - **Bracket check** — reads each deck's Archidekt list (the decklist link on
-  playgroup.gg) against Wizards' December 14, 2026 bracket rules. A deck
+  playgroup.gg, or the deck it's linked to in the Decks tab) against Wizards' December 14, 2026 bracket rules. A deck
   with an infinite two-card combo, fast mana, or more Game Changers than its
   bracket allows is raised to the lowest bracket it fits, in the Vault, the
   pod's spread check and the game form, until its list changes. Open a deck

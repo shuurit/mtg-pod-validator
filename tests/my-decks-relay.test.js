@@ -49,7 +49,7 @@ function setup(answers = {}) {
     },
   };
   vm.createContext(ctx);
-  vm.runInContext(["deckBridge", "playerDeckRecords", "handleMyDecks", "handleMyDeckLink", "parseTime", "deckSnapshotStale", "deckSnapshotSummaries"].map(source).join("\n"), ctx);
+  vm.runInContext(["deckBridge", "playerDeckRecords", "handleMyDecks", "handleMyDeckLink", "storeDeckArchidektLink", "parseTime", "deckSnapshotStale", "deckSnapshotSummaries"].map(source).join("\n"), ctx);
   vm.runInContext("var DECK_SNAPSHOT_MAX_AGE_HOURS = 20;", ctx);
   const env = { DB: d1(db), DECK_BRIDGE_KEY: "k" };
   const session = { playerId: 1, discordUserId: "900100" };
@@ -77,7 +77,7 @@ test("GET /my-decks: no bridge key still lists the decks, and says why Archidekt
 });
 
 test("POST /my-decks/link: only your own decks, and always as you", async () => {
-  const { ctx, env, session, calls } = setup({ "pod-deck-link": b => ({ ok: true, ...b }) });
+  const { ctx, env, session, calls, db } = setup({ "pod-deck-link": b => ({ ok: true, ...b }) });
   const link = body => ctx.handleMyDeckLink({ json: async () => body }, env, session);
   assert.equal((await link({ podDeckId: 20, archidektDeckId: 1 })).status, 403);
   assert.equal(calls.length, 0);
@@ -85,6 +85,11 @@ test("POST /my-decks/link: only your own decks, and always as you", async () => 
   assert.equal(ok.status, 200);
   assert.equal(calls[0].body.discordId, "900100");
   assert.equal(calls[0].body.archidektDeckId, 500);
+  // Kept here too, for the bracket check; unlinking drops it.
+  const kept = () => db.prepare("SELECT deck_id, decklist_url FROM deck_archidekt_links").all().map(r => [r.deck_id, r.decklist_url]);
+  assert.deepEqual(kept(), [[10, "https://archidekt.com/decks/500"]]);
+  await link({ podDeckId: 10, archidektDeckId: null });
+  assert.deepEqual(kept(), []);
 });
 
 // ---- Stored deck copies (deck_snapshots) ----

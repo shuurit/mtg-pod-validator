@@ -594,12 +594,21 @@ CREATE TABLE deck_snapshots (
 );
 CREATE INDEX idx_deck_snapshots_fetched ON deck_snapshots(fetched_at);
 
+-- Which Archidekt deck a deck is, for decks with no decklist link on
+-- playgroup.gg. Written when its owner links it in the Decks tab; only the
+-- bracket check reads it (DECK_LIST_URL in relay.js). Apart from
+-- decks.decklist_url, which every playgroup.gg sync overwrites.
+CREATE TABLE deck_archidekt_links (
+  deck_id INTEGER PRIMARY KEY REFERENCES decks(id),
+  decklist_url TEXT NOT NULL
+);
+
 -- The bracket check's last result for each deck with an Archidekt list (see
 -- "Bracket check" in relay.js). The floor is applied when a deck is read,
 -- never written to decks.bracket, so fixing the list undoes it.
 CREATE TABLE deck_bracket_checks (
   deck_id INTEGER PRIMARY KEY REFERENCES decks(id),
-  -- The list that was read. A deck whose decklist_url has changed since
+  -- The list that was read. A deck whose list link has changed since
   -- counts as unchecked.
   decklist_url TEXT NOT NULL,
   -- The lowest bracket the list fits; NULL if it has never been read.
