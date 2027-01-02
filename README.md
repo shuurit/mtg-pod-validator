@@ -24,6 +24,14 @@ small Cloudflare Worker relay backed by a Cloudflare D1 database. Works great
 - **New Decks** — new playgroup.gg decks for active players, detected live and independent of whether a game's been played
   with them yet. Review, pick a bracket (1–5) for anything new, and submit
   once to add it all. The tab button shows a badge when something's pending.
+  Each deck's list is bracket-checked first, and brackets it doesn't fit
+  can't be picked.
+- **Bracket check** — reads each deck's Archidekt list (the decklist link on
+  playgroup.gg) against Wizards' December 14, 2026 bracket rules. A deck
+  with an infinite two-card combo, fast mana, or more Game Changers than its
+  bracket allows is raised to the lowest bracket it fits, in the Vault, the
+  pod's spread check and the game form, until its list changes. Open a deck
+  in the Vault to see why, or to check it again.
 - **Player Win Rates** — playgroup.gg's tracked win rate side-by-side with
   the app's own calculated Player Adjusted Win Rate.
 

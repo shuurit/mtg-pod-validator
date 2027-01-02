@@ -593,3 +593,21 @@ CREATE TABLE deck_snapshots (
   PRIMARY KEY (player_id, archidekt_deck_id)
 );
 CREATE INDEX idx_deck_snapshots_fetched ON deck_snapshots(fetched_at);
+
+-- The bracket check's last result for each deck with an Archidekt list (see
+-- "Bracket check" in relay.js). The floor is applied when a deck is read,
+-- never written to decks.bracket, so fixing the list undoes it.
+CREATE TABLE deck_bracket_checks (
+  deck_id INTEGER PRIMARY KEY REFERENCES decks(id),
+  -- The list that was read. A deck whose decklist_url has changed since
+  -- counts as unchecked.
+  decklist_url TEXT NOT NULL,
+  -- The lowest bracket the list fits; NULL if it has never been read.
+  floor INTEGER CHECK (floor BETWEEN 1 AND 5),
+  -- Why: { gameChangers, fastMana, combos, review } (bracketFacts in relay.js).
+  facts_json TEXT,
+  checked_at TEXT,
+  -- The last try, and why it failed. A failed try keeps the last good floor.
+  attempted_at TEXT NOT NULL DEFAULT (datetime('now')),
+  error TEXT
+);

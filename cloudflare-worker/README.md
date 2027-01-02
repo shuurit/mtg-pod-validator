@@ -362,6 +362,21 @@ works without one.
   timeout) or answering in a shape it doesn't recognise gives `{checked:
   false, reason}`, which the page shows as "not checked", never as passing.
   Not cached. No key needed.
+- `POST /decks/bracket-check` — the bracket check ("Bracket check" in
+  `relay.js`). `{deckId}` reads that deck's Archidekt list now and stores the
+  result in `deck_bracket_checks`; `{urls: [...]}` (at most 5) checks lists
+  that aren't in the app yet and stores nothing. Each check is one Archidekt
+  request and one Commander Spellbook request, no keys. Also run when a deck
+  is picked for the pod, before the spread is judged, and by the hourly job
+  (4 decks a run, each about once a day).
+  - **What sets the floor:** Game Changers (1+ → 3, 4+ → 4, 7+ → 5), fast
+    mana (1+ → 4, 4+ → 5), and two-card combos that go infinite or that
+    Spellbook puts at bracket 4 (→ 4). Mass land denial and several
+    extra-turn cards are reported, never enforced.
+  - **How it's applied:** when decks are read (`applyBracketFloor`), never
+    written to `decks.bracket`. A failed check keeps the last good result.
+  - Needs `migration_2027_01_deck_bracket_checks.sql` run first; without it
+    nothing is checked, and everything else works as before.
 
 ## Updating an already-deployed Worker (new code only, no new bindings)
 

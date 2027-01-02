@@ -9277,3 +9277,40 @@ button.db-swap-info {
 .md-fresh-checking { font-style: italic; }
 .md-fresh-updated { color: var(--good); }
 .md-fresh-failed { color: var(--warn); }
+
+/* ---------- Bracket check (buildBracketCheckPanel / applyRosterBracketCheck in app.js) ---------- */
+.bracket-check {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 0.85rem;
+  text-align: left;
+}
+.bracket-check.is-raised {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+.bracket-check-lead { margin: 0; font-weight: 600; }
+.bracket-check ul, .uta-bracket-check ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.bracket-check li, .uta-bracket-check li { margin: 3px 0; overflow-wrap: anywhere; }
+.bracket-check-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 8px;
+}
+button.bracket-check-again { min-height: 44px; }
+.bracket-check-foot .hint { margin: 0; font-size: 0.78rem; }
+.bracket-check a { color: inherit; }
+.hint.uta-bracket-check { margin: 4px 0 0; font-size: 0.78rem; }
+button.uta-bracket-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.bracket-unchecked-note { margin: 0 0 12px; }
+@media (max-width: 480px) {
+  .db-bracket-toggle .view-toggle-btn span { font-size: 0.56rem; letter-spacing: 0; text-transform: none; }
+  .uta-bracket-name { font-size: 0.5rem; letter-spacing: -0.02em; }
+}

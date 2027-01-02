@@ -549,7 +549,8 @@ test("no page for the pair says so; the fallback reads the first commander's pag
 test("the combo check sends both commanders to Spellbook", () => {
   const h = source("handleDeckBuilderCombos");
   assert.match(h, /Array\.isArray\(body && body\.commanders\) \? body\.commanders : \[body && body\.commander\]/);
-  assert.match(h, /commanders: commanders\.map\(card => \(\{ card, quantity: 1 \}\)\)/);
+  assert.match(h, /fetchTwoCardCombos\(commanders, cards\)/);
+  assert.match(source("fetchTwoCardCombos"), /commanders: commanders\.map\(card => \(\{ card, quantity: 1 \}\)\)/);
 });
 
 test("the browser's slug rule matches the relay's", () => {

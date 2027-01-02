@@ -120,9 +120,10 @@
  *                POST /api/internal/pod-vote/*, the proposal polls in the Discord vote channel
  *                and the "new pod vote" DMs; unset = proposals vote in the app only)
  * Outside APIs, no keys: EDHREC + Scryfall (GET /deck-builder/candidates),
- *              Commander Spellbook (POST /deck-builder/combos)
+ *              Commander Spellbook (POST /deck-builder/combos, bracket check),
+ *              Archidekt's public deck API (bracket check)
  * Cron:        hourly (wrangler.toml [triggers]) -- refreshDeckSnapshots, the Decks
- *              tab's stored deck copies
+ *              tab's stored deck copies, and refreshBracketChecks
  *              every minute -- runProposalReminders, vote-deadline reminder DMs
  *              every 5 minutes -- runProposalPollSync, the Discord proposal polls
  *                (and, at most every 30 minutes, the #pod_rules mirror)
@@ -1881,7 +1882,7 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
 
   const { results: deckRows } = await env.DB.prepare(`
     SELECT d.id, d.player_id, d.name, d.playgroup_deck_id, d.archived, d.new_deck,
-           d.potential_bracket_4, d.bracket AS bracket_override, d.color_identity,
+           d.potential_bracket_4, d.bracket AS bracket_override, d.color_identity, d.decklist_url,
            (SELECT gr.bracket FROM game_results gr JOIN games g ON g.id = gr.game_id
             WHERE gr.deck_id = d.id ORDER BY g.id DESC LIMIT 1) AS last_logged_bracket,
            COALESCE(
@@ -1910,8 +1911,10 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
     ORDER BY d.id
   `).bind(seasonId).all();
 
+  const bracketChecks = await readBracketChecks(env);
   const decksByPlayer = {};
-  for (const d of deckRows) {
+  for (const row of deckRows) {
+    const d = applyBracketFloor(row, bracketChecks.get(row.id));
     const bracketPending = isBracketPending(d);
     (decksByPlayer[d.player_id] ||= []).push({
       id: d.id,
@@ -1919,6 +1922,7 @@ async function computePlayersData(env, { includeInactive = false } = {}) {
       power: effectiveDeckPower(d),
       bracket: d.bracket_override,
       bracketPending,
+      bracketCheck: bracketCheckView(bracketChecks.get(d.id), d.decklist_url, d.bracket_raised_from),
       // Explicitly maintained (decks.new_deck), not inferred from
       // game_results -- see schema.sql. Set Up Pod exempts these from the
       // power-spread check (see evaluatePod in app.js): baseline_power is
@@ -3040,10 +3044,50 @@ function parseSpellbookCombos(body) {
       cards,
       produces: (Array.isArray(v.produces) ? v.produces : []).map(f => f && f.feature && f.feature.name).filter(Boolean),
       bracketTag: v.bracketTag ?? v.bracket_tag ?? null,
+      // Since the December 2026 bracket update: the lowest bracket Spellbook
+      // says allows this combo (or leaves it to the players to judge).
+      bracket: Number.isInteger(v.bracket) ? v.bracket : null,
       url: `${SPELLBOOK_SITE_BASE}/combo/${encodeURIComponent(String(v.id))}/`,
     });
   }
   return { checked: true, combos };
+}
+
+// The two-card combos in a list, from Spellbook: { checked: true, combos } or
+// { checked: false, reason }, never throwing. Build a Deck and the bracket
+// check both use it. A list with a lot of combos comes in pages; a page that
+// can't be read makes the whole answer unchecked, never a short one.
+const SPELLBOOK_MAX_PAGES = 4;
+async function fetchTwoCardCombos(commanders, cards) {
+  const combos = [];
+  let url = `${SPELLBOOK_API_BASE}/find-my-combos`;
+  try {
+    for (let page = 0; page < SPELLBOOK_MAX_PAGES; page++) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "User-Agent": DECK_BUILDER_USER_AGENT, Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          main: cards.map(card => ({ card, quantity: 1 })),
+          commanders: commanders.map(card => ({ card, quantity: 1 })),
+        }),
+        signal: AbortSignal.timeout(DECK_BUILDER_COMBO_TIMEOUT_MS),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = await res.json();
+      const answer = parseSpellbookCombos(body);
+      if (!answer.checked) {
+        console.error("Spellbook find-my-combos: unrecognised response shape");
+        return answer;
+      }
+      combos.push(...answer.combos);
+      if (typeof body.next !== "string" || !body.next.startsWith(`${SPELLBOOK_API_BASE}/`)) break;
+      url = body.next;
+    }
+    return { checked: true, combos };
+  } catch (err) {
+    console.error(`Spellbook find-my-combos failed: ${err.message}`);
+    return { checked: false, reason: "unavailable" };
+  }
 }
 
 async function handleDeckBuilderCombos(request) {
@@ -3055,25 +3099,242 @@ async function handleDeckBuilderCombos(request) {
   if (!cards || !cards.length) return jsonResponse({ error: "Send the deck's card names." }, 400);
   if (cards.length > DECK_BUILDER_COMBO_MAX_CARDS) return jsonResponse({ error: `At most ${DECK_BUILDER_COMBO_MAX_CARDS} cards.` }, 400);
 
-  let answer;
-  try {
-    const res = await fetch(`${SPELLBOOK_API_BASE}/find-my-combos`, {
-      method: "POST",
-      headers: { "User-Agent": DECK_BUILDER_USER_AGENT, Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({
-        main: cards.map(card => ({ card, quantity: 1 })),
-        commanders: commanders.map(card => ({ card, quantity: 1 })),
-      }),
-      signal: AbortSignal.timeout(DECK_BUILDER_COMBO_TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    answer = parseSpellbookCombos(await res.json());
-    if (!answer.checked) console.error("Spellbook find-my-combos: unrecognised response shape");
-  } catch (err) {
-    console.error(`Spellbook find-my-combos failed: ${err.message}`);
-    answer = { checked: false, reason: "unavailable" };
-  }
+  const answer = await fetchTwoCardCombos(commanders, cards);
   return jsonResponse(answer, 200, { "Cache-Control": "no-store" });
+}
+
+// ---------- Bracket check ----------
+// Reads a deck's Archidekt list (decks.decklist_url, synced from
+// playgroup.gg) and works out the lowest bracket it fits under Wizards'
+// December 14, 2026 rules:
+//   no Game Changers in 1-2, up to 3 in 3, up to 6 in 4
+//   no fast-mana Game Changers in 1-3, up to 3 in 4
+//   no two-card combos in 1-3
+// That's the deck's floor. Wherever a deck's bracket or power is read
+// (computePlayersData, fetchTableDecks) a deck sitting lower is treated as
+// being at its floor -- see applyBracketFloor. Nothing is written to
+// decks.bracket or game_results, so taking the cards out undoes it at the
+// next check.
+//
+// Mass land denial and more than one extra-turn card are only ever
+// reported ("review"): both rules turn on how the card is used, and the
+// card lists overreach (Price of Glory counts as land denial).
+//
+// Checked when a deck is picked for the pod, again before the spread is
+// judged if that's old, on request (POST /decks/bracket-check), and by the
+// hourly job. A list that can't be read keeps its last good result.
+const ARCHIDEKT_API_BASE = "https://archidekt.com/api";
+const BRACKET_CHECK_TIMEOUT_MS = 10000;
+const BRACKET_CHECK_PICK_MAX_AGE_HOURS = 1;
+const BRACKET_CHECK_TABLE_MAX_AGE_HOURS = 6;
+const BRACKET_CHECK_TABLE_WAIT_MS = 9000;
+const BRACKET_CHECK_JOB_MAX_AGE_HOURS = 20;
+const BRACKET_CHECK_JOB_PER_RUN = 4;
+const BRACKET_CHECK_MAX_URLS = 5;
+
+// Wizards' "Permanent Fast Mana" Game Changers (Dec 14, 2026). Must match
+// FAST_MANA in deck-builder.js.
+const FAST_MANA = new Set([
+  "ancient tomb", "chrome mox", "gaea's cradle", "gemstone caverns", "grim monolith", "lion's eye diamond",
+  "mana vault", "mishra's workshop", "mox amber", "mox diamond", "mox opal", "serra's sanctum",
+]);
+
+function archidektDeckIdFromUrl(url) {
+  const m = /^https?:\/\/(?:www\.)?archidekt\.com\/decks\/(\d{1,12})(?:[/?#]|$)/i.exec(String(url || ""));
+  return m ? Number(m[1]) : null;
+}
+
+// Archidekt's public deck answer -> { commanders: [names], cards: [{ name,
+// gameChanger, extraTurn, massLandDenial }] }, commanders included in cards.
+// A card belongs to its first category: one that's out of the deck
+// (Maybeboard) or the sideboard doesn't count.
+function parseArchidektList(deck) {
+  const categories = new Map((Array.isArray(deck && deck.categories) ? deck.categories : []).map(c => [c.name, c]));
+  const commanders = [];
+  const cards = [];
+  for (const row of Array.isArray(deck && deck.cards) ? deck.cards : []) {
+    const oracle = row && row.card && row.card.oracleCard;
+    if (!oracle || typeof oracle.name !== "string" || row.deletedAt) continue;
+    const first = (row.categories || [])[0];
+    const category = categories.get(first);
+    if (first === "Sideboard" || first === "Maybeboard" || (category && category.includedInDeck === false)) continue;
+    if (first === "Commander" || (category && category.isPremier)) commanders.push(oracle.name);
+    cards.push({
+      name: oracle.name,
+      gameChanger: !!oracle.gameChanger,
+      extraTurn: !!oracle.extraTurns,
+      massLandDenial: !!oracle.massLandDenial,
+    });
+  }
+  return { commanders, cards };
+}
+
+// Whether a two-card combo moves a deck to bracket 4: anything infinite
+// (the pod's rule, including combos that need some setup), and anything
+// Spellbook itself puts at 4 or up, like one that just wins the game.
+function comboNeedsBracket4(combo) {
+  return (combo.produces || []).some(p => /^(near-)?infinite/i.test(p)) || (combo.bracket || 0) >= 4;
+}
+
+function bracketFacts(cards, combos) {
+  const names = list => [...new Set(list.map(c => c.name))];
+  const review = [];
+  const mld = names(cards.filter(c => c.massLandDenial));
+  const turns = names(cards.filter(c => c.extraTurn));
+  if (mld.length) review.push({ kind: "massLandDenial", cards: mld });
+  if (turns.length > 1) review.push({ kind: "extraTurns", cards: turns });
+  return {
+    gameChangers: names(cards.filter(c => c.gameChanger)),
+    fastMana: names(cards.filter(c => c.gameChanger && FAST_MANA.has(c.name.toLowerCase()))),
+    combos: combos.filter(comboNeedsBracket4).slice(0, 10)
+      .map(c => ({ cards: c.cards, produces: c.produces.slice(0, 2), url: c.url })),
+    review,
+  };
+}
+
+function bracketFloor(facts) {
+  const gc = facts.gameChangers.length;
+  const fast = facts.fastMana.length;
+  if (gc > 6 || fast > 3) return 5;
+  if (gc > 3 || fast > 0 || facts.combos.length) return 4;
+  return gc > 0 ? 3 : 1;
+}
+
+// One list, read live -> { floor, facts } or { error }. Never throws, and
+// never a floor from half an answer: without Spellbook it's an error.
+async function readBracketCheck(url) {
+  const id = archidektDeckIdFromUrl(url);
+  if (!id) return { error: "Its decklist isn't on Archidekt, so it can't be read." };
+  let list;
+  try {
+    const res = await fetch(`${ARCHIDEKT_API_BASE}/decks/${id}/`, {
+      headers: { "User-Agent": DECK_BUILDER_USER_AGENT, Accept: "application/json" },
+      signal: AbortSignal.timeout(BRACKET_CHECK_TIMEOUT_MS),
+    });
+    if ([400, 401, 403, 404].includes(res.status)) return { error: "Its Archidekt list is private or gone." };
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    list = parseArchidektList(await res.json());
+  } catch (err) {
+    console.error(`bracket check: Archidekt deck ${id} failed: ${err.message}`);
+    return { error: "Archidekt didn't answer." };
+  }
+  if (!list.cards.length) return { error: "Its Archidekt list is empty." };
+  const commanders = new Set(list.commanders);
+  const main = [...new Set(list.cards.map(c => c.name))].filter(n => !commanders.has(n));
+  const answer = await fetchTwoCardCombos([...commanders], main);
+  if (!answer.checked) return { error: "Commander Spellbook didn't answer." };
+  const facts = bracketFacts(list.cards, answer.combos);
+  return { floor: bracketFloor(facts), facts };
+}
+
+async function storeBracketCheck(env, deckId, url, result) {
+  if (result.error) {
+    // Keep the last good result, unless it was for a different list.
+    await env.DB.prepare(
+      `INSERT INTO deck_bracket_checks (deck_id, decklist_url, attempted_at, error) VALUES (?1, ?2, datetime('now'), ?3)
+       ON CONFLICT(deck_id) DO UPDATE SET
+         floor = CASE WHEN decklist_url = ?2 THEN floor END,
+         facts_json = CASE WHEN decklist_url = ?2 THEN facts_json END,
+         checked_at = CASE WHEN decklist_url = ?2 THEN checked_at END,
+         decklist_url = ?2, attempted_at = datetime('now'), error = ?3`
+    ).bind(deckId, url, result.error).run();
+    return;
+  }
+  await env.DB.prepare(
+    `INSERT INTO deck_bracket_checks (deck_id, decklist_url, floor, facts_json, checked_at, attempted_at, error)
+     VALUES (?1, ?2, ?3, ?4, datetime('now'), datetime('now'), NULL)
+     ON CONFLICT(deck_id) DO UPDATE SET decklist_url = ?2, floor = ?3, facts_json = ?4,
+       checked_at = datetime('now'), attempted_at = datetime('now'), error = NULL`
+  ).bind(deckId, url, result.floor, JSON.stringify(result.facts)).run();
+}
+
+// deck id -> its stored check, for the list it has now. Empty if the table
+// can't be read, so a problem here never takes down /players or the pod.
+async function readBracketChecks(env) {
+  const out = new Map();
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT c.deck_id, c.floor, c.facts_json, c.checked_at, c.error
+       FROM deck_bracket_checks c JOIN decks d ON d.id = c.deck_id AND d.decklist_url = c.decklist_url`
+    ).all();
+    for (const r of results) {
+      let facts = null;
+      try { facts = JSON.parse(r.facts_json); } catch { facts = null; }
+      out.set(r.deck_id, { floor: facts ? r.floor : null, facts, checkedAt: r.checked_at, error: r.error });
+    }
+  } catch (err) {
+    console.error(`bracket checks read failed: ${err.message}`);
+  }
+  return out;
+}
+
+// A deck row (bracket_override, last_logged_bracket, computed_power) with
+// its floor applied: one sitting below it reads as declared at the floor,
+// so its power starts from there until a game is logged at that bracket --
+// the same thing POST /decks/bracket does by hand. bracket_raised_from is
+// the bracket it was at, or null when nothing changed.
+function applyBracketFloor(d, check) {
+  const at = d.bracket_override ?? d.last_logged_bracket ?? Math.floor(d.computed_power);
+  const floor = check ? check.floor : null;
+  if (!floor || at >= floor) return { ...d, bracket_raised_from: null };
+  return { ...d, bracket_override: floor, bracket_raised_from: at };
+}
+
+// What the app shows for a deck's check. status: "ok"; "failed" (the last
+// try failed; floor and facts are the last good ones, if any); "waiting"
+// (not tried yet); "no-list".
+function bracketCheckView(check, url, raisedFrom) {
+  const status = !url ? "no-list" : !check ? "waiting" : check.error ? "failed" : "ok";
+  return {
+    status,
+    error: (check && check.error) || null,
+    checkedAt: (check && check.checkedAt) || null,
+    floor: (check && check.floor) || null,
+    raisedFrom: raisedFrom ?? null,
+    ...((check && check.facts) || { gameChangers: [], fastMana: [], combos: [], review: [] }),
+  };
+}
+
+// Checks the given decks (ids), or the longest-waiting active ones (ids
+// null), whose last try is older than maxAgeHours. Returns how many.
+async function refreshBracketChecks(env, ids, maxAgeHours, limit = 12) {
+  const { results } = await env.DB.prepare(
+    `SELECT d.id, d.decklist_url FROM decks d
+     LEFT JOIN deck_bracket_checks c ON c.deck_id = d.id AND c.decklist_url = d.decklist_url
+     WHERE d.decklist_url IS NOT NULL AND d.archived = 0
+       AND (?1 IS NULL OR d.id IN (SELECT value FROM json_each(?1)))
+       AND (c.attempted_at IS NULL OR c.attempted_at <= datetime('now', ?2))
+     ORDER BY c.attempted_at ASC LIMIT ?3`
+  ).bind(ids ? JSON.stringify(ids) : null, `-${maxAgeHours} hours`, limit).all();
+  await Promise.all(results.map(async d => storeBracketCheck(env, d.id, d.decklist_url, await readBracketCheck(d.decklist_url))));
+  return results.length;
+}
+
+// POST /decks/bracket-check
+//   { deckId }    check one of the app's decks now, and store it
+//   { urls: [] }  check lists that aren't in the app yet (Update the App's
+//                 new decks); nothing stored. Answers { results: { url: view } }
+async function handleBracketCheck(request, env) {
+  const body = await request.json().catch(() => null);
+  const noStore = { "Cache-Control": "no-store" };
+  if (body && Number.isInteger(body.deckId)) {
+    const deck = await env.DB.prepare("SELECT id, decklist_url FROM decks WHERE id = ?").bind(body.deckId).first();
+    if (!deck) return jsonResponse({ error: `Unknown deck: ${body.deckId}` }, 400);
+    if (!deck.decklist_url) return jsonResponse({ error: "This deck has no decklist link on playgroup.gg." }, 400);
+    const result = await readBracketCheck(deck.decklist_url);
+    await storeBracketCheck(env, deck.id, deck.decklist_url, result);
+    if (result.error) return jsonResponse({ error: result.error }, 502);
+    return jsonResponse({ ok: true, floor: result.floor }, 200, noStore);
+  }
+  const urls = Array.isArray(body && body.urls) ? [...new Set(body.urls.filter(u => typeof u === "string" && u.length <= 300))] : [];
+  if (!urls.length || urls.length > BRACKET_CHECK_MAX_URLS) {
+    return jsonResponse({ error: `Send a deckId, or 1 to ${BRACKET_CHECK_MAX_URLS} decklist urls.` }, 400);
+  }
+  const results = await Promise.all(urls.map(async url => {
+    const r = await readBracketCheck(url);
+    return [url, bracketCheckView({ floor: r.floor, facts: r.facts, error: r.error }, url, null)];
+  }));
+  return jsonResponse({ results: Object.fromEntries(results) }, 200, noStore);
 }
 
 // ---------- POST /deck-builder/collection-picks ("What are you looking for?") ----------
@@ -5660,7 +5921,7 @@ function rangePower(power) {
 }
 
 // The decks a table check or pick needs, with power worked out exactly the
-// way /players does (effectiveDeckPower), then rounded by rangePower, so the
+// way /players does (applyBracketFloor, effectiveDeckPower), then rounded by rangePower, so the
 // server's verdict always matches the numbers the app shows. `where` is a fixed fragment,
 // never user input; only the bound values vary.
 async function fetchTableDecks(env, where, binds) {
@@ -5677,8 +5938,10 @@ async function fetchTableDecks(env, where, binds) {
            ) AS computed_power
     FROM decks d WHERE ${where}
   `).bind(...binds).all();
-  return results.map(d => ({
+  const checks = await readBracketChecks(env);
+  return results.map(row => applyBracketFloor(row, checks.get(row.id))).map(d => ({
     id: d.id,
+    bracketChecked: !!(checks.get(d.id) && checks.get(d.id).floor),
     playerId: d.player_id,
     archived: !!d.archived,
     newDeck: !!d.new_deck,
@@ -5810,6 +6073,8 @@ async function applyTableOp(env, read, body, viewerId) {
         spread,
         tolerance: TABLE_RANGE_TOLERANCE,
         exemptCount: next.seats.length - judged.length,
+        // A count only: which decks these are would give away who's playing what.
+        bracketUncheckedCount: next.seats.filter(s => !byId.get(s.deckId).bracketChecked).length,
         entries,
       };
       return { changed: true, state: next };
@@ -5846,7 +6111,20 @@ async function handleTableRead(request, env, session) {
   return jsonResponse(maskTable(read.state, read.version, session.playerId), 200, { "Cache-Control": "no-store" });
 }
 
-async function handleTableWrite(request, env, session) {
+// Before the spread is judged: check any picked deck whose bracket check is
+// missing or old. Picking already started one, so this is normally nothing.
+// Waits only so long; a slow or failed check never stops the pod.
+async function checkPickedBrackets(env, ctx) {
+  const { state } = await readTable(env);
+  const ids = state.seats.map(s => s.deckId).filter(id => id != null);
+  if (!ids.length) return;
+  const work = refreshBracketChecks(env, ids, BRACKET_CHECK_TABLE_MAX_AGE_HOURS)
+    .catch(err => console.error(`bracket check before the spread failed: ${err.message}`));
+  ctx.waitUntil(work);
+  await Promise.race([work, new Promise(r => setTimeout(r, BRACKET_CHECK_TABLE_WAIT_MS))]);
+}
+
+async function handleTableWrite(request, env, ctx, session) {
   let body;
   try {
     body = await request.json();
@@ -5855,6 +6133,8 @@ async function handleTableWrite(request, env, session) {
   }
   if (!body || !TABLE_OPS.has(body.op)) return jsonResponse({ error: "Unknown table action." }, 400);
 
+  if (body.op === "check") await checkPickedBrackets(env, ctx);
+
   for (let attempt = 0; attempt < TABLE_WRITE_ATTEMPTS; attempt++) {
     const read = await readTable(env);
     const result = await applyTableOp(env, read, body, session.playerId);
@@ -5862,6 +6142,10 @@ async function handleTableWrite(request, env, session) {
     if (!result.changed) return jsonResponse(maskTable(read.state, read.version, session.playerId), 200);
     const version = await writeTable(env, result.state, read);
     if (version !== null) {
+      if (body.op === "pick") {
+        ctx.waitUntil(refreshBracketChecks(env, [body.deckId], BRACKET_CHECK_PICK_MAX_AGE_HOURS)
+          .catch(err => console.error(`bracket check on pick failed: ${err.message}`)));
+      }
       const view = maskTable(result.state, version, session.playerId);
       if (result.undoable) view.undoToken = version;
       return jsonResponse(view, 200);
@@ -7063,7 +7347,7 @@ export default {
     }
 
     if (isTableRoute && request.method === "POST") {
-      return handleTableWrite(request, env, session);
+      return handleTableWrite(request, env, ctx, session);
     }
 
     if (request.method === "GET" && url.pathname === "/deck-builder/candidates") {
@@ -7228,6 +7512,10 @@ export default {
       return handleDeckBracketWrite(request, env);
     }
 
+    if (request.method === "POST" && url.pathname === "/decks/bracket-check") {
+      return handleBracketCheck(request, env);
+    }
+
     if (request.method === "POST" && url.pathname === "/decks/potential-bracket-4") {
       return handleDeckPotentialBracket4Write(request, env);
     }
@@ -7250,6 +7538,10 @@ export default {
     ctx.waitUntil(lockInEndedSeasons(env, ctx).catch(err => console.error(`season lock-in job failed: ${err.message}`)));
     ctx.waitUntil(
       refreshDeckSnapshots(env, ctx).catch(err => console.error(`deck snapshot job failed: ${err.message}`))
+    );
+    ctx.waitUntil(
+      refreshBracketChecks(env, null, BRACKET_CHECK_JOB_MAX_AGE_HOURS, BRACKET_CHECK_JOB_PER_RUN)
+        .catch(err => console.error(`bracket check job failed: ${err.message}`))
     );
   },
 };
