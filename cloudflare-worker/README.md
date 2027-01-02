@@ -370,8 +370,8 @@ works without one.
   is picked for the pod, before the spread is judged, and by the hourly job
   (4 decks a run, each about once a day).
   - **What sets the floor:** Game Changers (1+ → 3, 4+ → 4, 7+ → 5), fast
-    mana (1+ → 4, 4+ → 5), and two-card combos that go infinite or that
-    Spellbook puts at bracket 4 (→ 4). Mass land denial and several
+    mana (1+ → 4, 4+ → 5), and infinite two-card
+    combos (→ 4; Spellbook's own bracket isn't used). Mass land denial and several
     extra-turn cards are reported, never enforced.
   - **How it's applied:** when decks are read (`applyBracketFloor`), never
     written to `decks.bracket`. A failed check keeps the last good result.
